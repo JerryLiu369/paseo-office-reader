@@ -28,7 +28,8 @@
     "react": "19.1.0",
     "react-native": "0.81.5",
     "typescript": "^5.9.3",
-    "zod": "^4.4.3"
+    "zod": "^4.4.3",
+    "esbuild": "^0.25.0"
   },
   "repository": {
     "type": "git",

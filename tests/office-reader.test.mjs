@@ -7,13 +7,7 @@ import test from "node:test";
 import { deflateRawSync } from "node:zlib";
 
 const require = createRequire(import.meta.url);
-const esbuildPath = require.resolve("esbuild", {
-  paths: [
-    "/usr/local/lib/nodejs/node-v22.23.4-linux-arm64/lib/node_modules/@getpaseo/cli/node_modules",
-    process.cwd(),
-  ],
-});
-const esbuild = require(esbuildPath);
+const esbuild = require("esbuild");
 
 const tmpRoot = mkdtempSync(path.join(tmpdir(), "office-reader-test-"));
 const cacheDir = path.join(tmpRoot, "cache");

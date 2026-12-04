@@ -4,6 +4,6 @@
   "description": "Fast, native PDF, Word, Excel, and PowerPoint reader for Paseo powered by LibreOffice and Poppler with persistent disk caching, background pre-rendering, native Excel parsing, and lightweight fallback.",
   "media": [],
   "requirements": {
-    "paseo": ">=0.19.1"
+    "paseo": ">=0.18.0"
   }
 }

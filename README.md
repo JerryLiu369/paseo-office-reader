@@ -15,7 +15,7 @@ Office Reader uses native system binaries on the Paseo daemon host for high-fide
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y libreoffice poppler-utils fonts-noto-cjk
+sudo apt-get install -y libreoffice libreoffice-math poppler-utils fonts-noto-cjk
 ```
 
 ## Architecture

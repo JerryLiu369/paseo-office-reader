@@ -57,7 +57,17 @@ await esbuild.build({
   outfile: msComBundlePath,
 });
 
+const scrollMathBundlePath = path.join(tmpRoot, "scroll-math-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("client/scroll-math.ts")],
+  bundle: true,
+  platform: "neutral",
+  format: "esm",
+  outfile: scrollMathBundlePath,
+});
+
 const tools = await import(toolsBundlePath);
+const scrollMath = await import(scrollMathBundlePath);
 const pdfRenderer = await import(pdfBundlePath);
 const msCom = await import(msComBundlePath);
 
@@ -445,4 +455,61 @@ test("7. Windows MS Office COM PowerShell script & non-Windows guard", async () 
     assert.equal(res.ok, false);
     assert.match(res.reason, /only available on Windows/);
   }
+});
+
+
+test("8. Cross-platform scroll math: buildPageRects & computeScrollWindow", () => {
+  const pages = Array.from({ length: 21 }, (_, idx) => ({
+    page: idx + 1,
+    displayHeight: 500,
+  }));
+
+  // Partial onLayout measurements + fallback estimates
+  const measured = new Map([
+    [1, { y: 0, height: 540 }],
+    [2, { y: 540, height: 540 }],
+    [11, { y: 5400, height: 540 }],
+  ]);
+  const rects = scrollMath.buildPageRects(pages, measured, 10);
+  assert.equal(rects.length, 21);
+  assert.deepEqual(rects[0], { page: 1, y: 10, height: 540 });
+  assert.deepEqual(rects[10], { page: 11, y: 5410, height: 540 });
+  assert.equal(rects[2].y, 1090); // fallback continues from page 2 bottom (10 + 540 + 540)
+
+  // Full uniform measurements for 21 pages (each 540px, paddingTop = 10)
+  const fullMeasured = new Map(
+    pages.map((p) => [p.page, { y: (p.page - 1) * 540, height: 540 }]),
+  );
+  const fullRects = scrollMath.buildPageRects(pages, fullMeasured, 10);
+
+  // At top / negative iOS overscroll
+  const topState = scrollMath.computeScrollWindow(-40, 680, fullRects, 2);
+  assert.equal(topState.currentPage, 1);
+  assert.equal(topState.visibleRange.min, 1);
+  assert.ok(topState.prefetchRange.max >= 4);
+
+  // Scrolled to page 11 on mobile (page 11 is at y = 5410..5950)
+  const page11State = scrollMath.computeScrollWindow(5340, 680, fullRects, 2);
+  assert.equal(page11State.currentPage, 11);
+  assert.equal(page11State.visibleRange.min, 10);
+  assert.equal(page11State.visibleRange.max, 12);
+  // Buffer [5340 - 680, 5340 + 1360] = [4660, 6700] covers pages 9..13 (plus radius 2 => 8..14)
+  assert.ok(page11State.prefetchRange.min <= 9);
+  assert.ok(page11State.prefetchRange.max >= 13);
+
+  // Zoomed-in tall page (pageHeight 1400 > viewportHeight 680)
+  const tallRects = [
+    { page: 1, y: 10, height: 1400 },
+    { page: 2, y: 1410, height: 1400 },
+    { page: 3, y: 2810, height: 1400 },
+  ];
+  // Still mostly on page 1 (overlap 410 vs 270)
+  assert.equal(scrollMath.computeScrollWindow(1000, 680, tallRects, 2).currentPage, 1);
+  // Crossed midpoint onto page 2 (overlap 190 vs 490)
+  assert.equal(scrollMath.computeScrollWindow(1220, 680, tallRects, 2).currentPage, 2);
+
+  // Viewport not yet measured fallback
+  const unmeasuredState = scrollMath.computeScrollWindow(500, 0, fullRects, 2);
+  assert.equal(unmeasuredState.currentPage, 1);
+  assert.deepEqual(unmeasuredState.prefetchRange, { min: 1, max: 3 });
 });

@@ -2,9 +2,11 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { createElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { LayoutChangeEvent, NativeScrollEvent, NativeSyntheticEvent } from "react-native";
 import { ActivityIndicator, Image, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import type { OpenDocumentResult, PageDimension, PageTextLayer } from "../shared/contracts";
 import { getPageTextLayerRpc, getPageTextRpc, renderPageRpc, searchPdfRpc } from "../shared/contracts";
+import { buildPageRects, computeScrollWindow, type MeasuredPageLayout } from "./scroll-math";
 
 type PdfDoc = Extract<OpenDocumentResult, { mode: "pdf" }>;
 type Theme = PluginHostProps["theme"];
@@ -18,6 +20,10 @@ interface CachedClientPage {
 interface WebElementLike {
   scrollIntoView?: (opts?: { behavior?: "smooth" | "auto"; block?: "start" | "center" | "end" }) => void;
   dataset?: Record<string, string | undefined>;
+}
+
+interface ScrollViewHandle {
+  scrollTo?: (opts: { x?: number; y?: number; animated?: boolean }) => void;
 }
 
 interface IntersectionEntryLike {
@@ -176,6 +182,7 @@ const PageSlot = memo(function PageSlot({
   renderPage,
   getPageTextLayer,
   registerNode,
+  onPageLayout,
 }: {
   docId: string;
   pageCount: number;
@@ -191,6 +198,7 @@ const PageSlot = memo(function PageSlot({
   renderPage: (input: { docId: string; page: number; dpi: number; prefetch: boolean }) => Promise<CachedClientPage>;
   getPageTextLayer: (input: { docId: string; page: number }) => Promise<PageTextLayer>;
   registerNode: (page: number, node: unknown) => void;
+  onPageLayout: (page: number, y: number, height: number) => void;
 }) {
   const imageKey = `${docId}|${dim.page}|${dpi}`;
   const textKey = `${docId}|${dim.page}`;
@@ -278,9 +286,18 @@ const PageSlot = memo(function PageSlot({
     [dim.page, registerNode],
   );
 
+  const handleLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const { y, height } = e.nativeEvent.layout;
+      onPageLayout(dim.page, y, height);
+    },
+    [dim.page, onPageLayout],
+  );
+
   return (
     <View
       ref={setRef as never}
+      onLayout={handleLayout}
       style={{
         alignItems: "center",
         marginBottom: 16,
@@ -378,17 +395,43 @@ export function DocumentViewer({
   const [searchTotal, setSearchTotal] = useState<number | null>(null);
   const [thumbMap, setThumbMap] = useState<Record<number, string>>({});
   const [visibleRange, setVisibleRange] = useState<{ min: number; max: number }>({ min: 1, max: 1 });
+  const [prefetchRange, setPrefetchRange] = useState<{ min: number; max: number }>({
+    min: 1,
+    max: Math.min(doc.pageCount, 1 + LAZY_WINDOW_RADIUS),
+  });
 
   const imageCacheRef = useRef<Map<string, CachedClientPage>>(new Map());
   const textCacheRef = useRef<Map<string, PageTextLayer>>(new Map());
   const pageNodesRef = useRef<Map<number, WebElementLike>>(new Map());
+  const pageMeasurementsRef = useRef<Map<number, MeasuredPageLayout>>(new Map());
   const visiblePagesRef = useRef<Set<number>>(new Set());
   const observerRef = useRef<IntersectionObserverLike | null>(null);
   const scrollContainerRef = useRef<unknown>(null);
+  const scrollYRef = useRef<number>(0);
+  const viewportHeightRef = useRef<number>(0);
+  const programmaticScrollUntilRef = useRef<number>(0);
   const inputFocusedRef = useRef(false);
 
   const zoom = ZOOM_LEVELS[zoomIdx];
   const dpi = dpiForZoom(zoom);
+  const contentPaddingVertical = compact ? 10 : 20;
+  const availableWidth = Math.max(280, windowWidth - (showThumbs && !compact ? 220 : 48));
+  const baseWidth = Math.min(availableWidth, 860);
+
+  const pageLayouts = useMemo(
+    () =>
+      doc.pages.map((p) => {
+        const displayWidth = Math.round(baseWidth * zoom);
+        const displayHeight = Math.round(displayWidth * (p.heightPt / p.widthPt));
+        return { dim: p, displayWidth, displayHeight };
+      }),
+    [doc.pages, baseWidth, zoom],
+  );
+
+  const pageRectInputs = useMemo(
+    () => pageLayouts.map((item) => ({ page: item.dim.page, displayHeight: item.displayHeight })),
+    [pageLayouts],
+  );
 
   // Inject ::selection style once on web for crisp translucent blue highlight
   useEffect(() => {
@@ -417,19 +460,65 @@ export function DocumentViewer({
     docObj.head.appendChild(styleEl);
   }, []);
 
+  const syncScrollWindow = useCallback(
+    (nextScrollY?: number, nextViewportHeight?: number) => {
+      if (typeof nextScrollY === "number" && Number.isFinite(nextScrollY)) {
+        scrollYRef.current = Math.max(0, nextScrollY);
+      }
+      if (typeof nextViewportHeight === "number" && Number.isFinite(nextViewportHeight) && nextViewportHeight > 0) {
+        viewportHeightRef.current = nextViewportHeight;
+      }
+
+      if (Date.now() < programmaticScrollUntilRef.current) return;
+      if (viewportHeightRef.current <= 0) return;
+
+      const rects = buildPageRects(pageRectInputs, pageMeasurementsRef.current, contentPaddingVertical);
+      const next = computeScrollWindow(
+        scrollYRef.current,
+        viewportHeightRef.current,
+        rects,
+        LAZY_WINDOW_RADIUS,
+      );
+
+      setVisibleRange((prev) =>
+        prev.min === next.visibleRange.min && prev.max === next.visibleRange.max ? prev : next.visibleRange,
+      );
+      setPrefetchRange((prev) =>
+        prev.min === next.prefetchRange.min && prev.max === next.prefetchRange.max ? prev : next.prefetchRange,
+      );
+      setCurrentPage((prev) => {
+        if (prev === next.currentPage) return prev;
+        if (!inputFocusedRef.current) {
+          setPageInput(String(next.currentPage));
+        }
+        return next.currentPage;
+      });
+    },
+    [pageRectInputs, contentPaddingVertical],
+  );
+
+  useEffect(() => {
+    pageMeasurementsRef.current.clear();
+  }, [doc.docId, baseWidth, zoom]);
+
   useEffect(() => {
     setCurrentPage(1);
     setPageInput("1");
-    setVisibleRange({ min: 1, max: Math.min(doc.pageCount, 2) });
+    const initVisMax = Math.min(doc.pageCount, 2);
+    setVisibleRange({ min: 1, max: initVisMax });
+    setPrefetchRange({ min: 1, max: Math.min(doc.pageCount, initVisMax + LAZY_WINDOW_RADIUS) });
     setThumbMap({});
     setSearchResults([]);
     setSearchTotal(null);
     imageCacheRef.current.clear();
     textCacheRef.current.clear();
     visiblePagesRef.current.clear();
+    pageMeasurementsRef.current.clear();
+    scrollYRef.current = 0;
+    programmaticScrollUntilRef.current = 0;
   }, [doc.docId, doc.pageCount]);
 
-  // Setup IntersectionObserver for continuous scroll lazy-loading & active page tracking
+  // Web fallback: IntersectionObserver when ScrollView viewport height is not yet measured
   useEffect(() => {
     if (Platform.OS !== "web") return;
     const g = globalThis as unknown as WebGlobalLike;
@@ -448,11 +537,17 @@ export function DocumentViewer({
           }
         }
 
+        if (Date.now() < programmaticScrollUntilRef.current) return;
+        if (viewportHeightRef.current > 0) return;
+
         if (visiblePagesRef.current.size > 0) {
           const sorted = Array.from(visiblePagesRef.current).sort((a, b) => a - b);
           const min = sorted[0];
           const max = sorted[sorted.length - 1];
           setVisibleRange((prev) => (prev.min === min && prev.max === max ? prev : { min, max }));
+          const pMin = Math.max(1, min - LAZY_WINDOW_RADIUS);
+          const pMax = Math.min(doc.pageCount, max + LAZY_WINDOW_RADIUS);
+          setPrefetchRange((prev) => (prev.min === pMin && prev.max === pMax ? prev : { min: pMin, max: pMax }));
           setCurrentPage((prev) => {
             if (prev === min) return prev;
             if (!inputFocusedRef.current) {
@@ -479,7 +574,7 @@ export function DocumentViewer({
       observer.disconnect();
       observerRef.current = null;
     };
-  }, [doc.docId]);
+  }, [doc.docId, doc.pageCount]);
 
   const registerPageNode = useCallback((page: number, node: unknown) => {
     const prev = pageNodesRef.current.get(page);
@@ -494,6 +589,18 @@ export function DocumentViewer({
       observerRef.current?.observe(el);
     }
   }, []);
+
+  const handlePageLayout = useCallback(
+    (page: number, y: number, height: number) => {
+      const prev = pageMeasurementsRef.current.get(page);
+      if (prev && Math.abs(prev.y - y) < 0.5 && Math.abs(prev.height - height) < 0.5) return;
+      pageMeasurementsRef.current.set(page, { y, height });
+      if (viewportHeightRef.current > 0) {
+        syncScrollWindow();
+      }
+    },
+    [syncScrollWindow],
+  );
 
   // Lazy load visible thumbnails around currentPage when thumbnail panel is open
   useEffect(() => {
@@ -518,15 +625,31 @@ export function DocumentViewer({
   const goToPage = useCallback(
     (next: number) => {
       const clamped = Math.max(1, Math.min(doc.pageCount, next));
+      programmaticScrollUntilRef.current = Date.now() + 600;
       setCurrentPage(clamped);
       setPageInput(String(clamped));
       setVisibleRange({ min: clamped, max: clamped });
+      setPrefetchRange({
+        min: Math.max(1, clamped - LAZY_WINDOW_RADIUS),
+        max: Math.min(doc.pageCount, clamped + LAZY_WINDOW_RADIUS),
+      });
+
+      const rects = buildPageRects(pageRectInputs, pageMeasurementsRef.current, contentPaddingVertical);
+      const targetRect = rects.find((r) => r.page === clamped);
+      const targetY = targetRect ? Math.max(0, targetRect.y - contentPaddingVertical) : 0;
+      scrollYRef.current = targetY;
+
       const node = pageNodesRef.current.get(clamped);
-      if (node?.scrollIntoView) {
+      if (Platform.OS === "web" && node?.scrollIntoView) {
         node.scrollIntoView({ behavior: "smooth", block: "start" });
+      } else {
+        (scrollContainerRef.current as ScrollViewHandle | null)?.scrollTo?.({
+          y: targetY,
+          animated: true,
+        });
       }
     },
-    [doc.pageCount],
+    [doc.pageCount, pageRectInputs, contentPaddingVertical],
   );
 
   // Web keyboard navigation
@@ -587,20 +710,30 @@ export function DocumentViewer({
     }
   };
 
-  const availableWidth = Math.max(280, windowWidth - (showThumbs && !compact ? 220 : 48));
-  const baseWidth = Math.min(availableWidth, 860);
+  const windowMin = Math.max(1, Math.min(prefetchRange.min, visibleRange.min - LAZY_WINDOW_RADIUS));
+  const windowMax = Math.min(doc.pageCount, Math.max(prefetchRange.max, visibleRange.max + LAZY_WINDOW_RADIUS));
 
-  const windowMin = Math.max(1, visibleRange.min - LAZY_WINDOW_RADIUS);
-  const windowMax = Math.min(doc.pageCount, visibleRange.max + LAZY_WINDOW_RADIUS);
+  const handleScrollViewLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const h = e.nativeEvent.layout.height;
+      if (h > 0) {
+        syncScrollWindow(undefined, h);
+      }
+    },
+    [syncScrollWindow],
+  );
 
-  const pageLayouts = useMemo(
-    () =>
-      doc.pages.map((p) => {
-        const displayWidth = Math.round(baseWidth * zoom);
-        const displayHeight = Math.round(displayWidth * (p.heightPt / p.widthPt));
-        return { dim: p, displayWidth, displayHeight };
-      }),
-    [doc.pages, baseWidth, zoom],
+  const handleScrollBeginDrag = useCallback(() => {
+    programmaticScrollUntilRef.current = 0;
+  }, []);
+
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const y = e.nativeEvent.contentOffset.y;
+      const layoutH = e.nativeEvent.layoutMeasurement?.height;
+      syncScrollWindow(y, layoutH && layoutH > 0 ? layoutH : undefined);
+    },
+    [syncScrollWindow],
   );
 
   return (
@@ -914,8 +1047,14 @@ export function DocumentViewer({
         <ScrollView
           ref={scrollContainerRef as never}
           style={{ flex: 1 }}
+          scrollEventThrottle={16}
+          onLayout={handleScrollViewLayout}
+          onScrollBeginDrag={handleScrollBeginDrag}
+          onScroll={handleScroll}
+          onScrollEndDrag={handleScroll}
+          onMomentumScrollEnd={handleScroll}
           contentContainerStyle={{
-            paddingVertical: compact ? 10 : 20,
+            paddingVertical: contentPaddingVertical,
             paddingHorizontal: compact ? 8 : 16,
             alignItems: "center",
           }}
@@ -942,6 +1081,7 @@ export function DocumentViewer({
                     renderPage={renderPage}
                     getPageTextLayer={getPageTextLayer}
                     registerNode={registerPageNode}
+                    onPageLayout={handlePageLayout}
                   />
                 );
               })}

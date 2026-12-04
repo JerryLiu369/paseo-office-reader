@@ -1,11 +1,13 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import type { PageDimension } from "../shared/contracts";
+import type { PageDimension, PageTextLayer, TextLine, TextWord } from "../shared/contracts";
 import { getPdfinfoCommand, getPdftoppmCommand, getPdftotextCommand } from "./tools";
+import { decodeXmlEntities, getXmlAttr } from "./xml";
 
 const execFileAsync = promisify(execFile);
 
 const MAX_PAGE_CACHE_ENTRIES = 64;
+const MAX_TEXT_LAYER_CACHE_ENTRIES = 64;
 const MAX_CONCURRENT_RENDERS = 2;
 
 export interface PdfMetadata {
@@ -29,20 +31,20 @@ interface CacheEntry {
   heightPt: number;
 }
 
-class PageLruCache {
-  private readonly map = new Map<string, CacheEntry>();
+class LruCache<V> {
+  private readonly map = new Map<string, V>();
 
   constructor(private readonly maxEntries: number) {}
 
-  get(key: string): CacheEntry | undefined {
+  get(key: string): V | undefined {
     const val = this.map.get(key);
-    if (!val) return undefined;
+    if (val === undefined) return undefined;
     this.map.delete(key);
     this.map.set(key, val);
     return val;
   }
 
-  set(key: string, val: CacheEntry): void {
+  set(key: string, val: V): void {
     if (this.map.has(key)) {
       this.map.delete(key);
     } else if (this.map.size >= this.maxEntries) {
@@ -67,7 +69,9 @@ class PageLruCache {
   }
 }
 
-const pageCache = new PageLruCache(MAX_PAGE_CACHE_ENTRIES);
+const pageCache = new LruCache<CacheEntry>(MAX_PAGE_CACHE_ENTRIES);
+const textLayerCache = new LruCache<PageTextLayer>(MAX_TEXT_LAYER_CACHE_ENTRIES);
+const inFlightTextLayers = new Map<string, Promise<PageTextLayer>>();
 
 export function getPdfPageCacheSize(): number {
   return pageCache.size;
@@ -75,6 +79,14 @@ export function getPdfPageCacheSize(): number {
 
 export function clearPdfPageCache(): void {
   pageCache.clear();
+}
+
+export function getPdfTextLayerCacheSize(): number {
+  return textLayerCache.size;
+}
+
+export function clearPdfTextLayerCache(): void {
+  textLayerCache.clear();
 }
 
 export async function inspectPdf(pdfPath: string): Promise<PdfMetadata> {
@@ -323,6 +335,124 @@ export async function renderPdfPage(
     cacheHit: false,
     renderMs: Date.now() - startedAt,
   };
+}
+
+export function parseBboxLayoutXml(
+  xml: string,
+  page: number,
+  fallbackWidthPt: number,
+  fallbackHeightPt: number,
+): PageTextLayer {
+  let widthPt = fallbackWidthPt;
+  let heightPt = fallbackHeightPt;
+
+  const pageMatch = /<page\b([^>]*)>/i.exec(xml);
+  if (pageMatch) {
+    const w = Number.parseFloat(getXmlAttr(pageMatch[1], "width") ?? "");
+    const h = Number.parseFloat(getXmlAttr(pageMatch[1], "height") ?? "");
+    if (Number.isFinite(w) && w > 0) widthPt = w;
+    if (Number.isFinite(h) && h > 0) heightPt = h;
+  }
+
+  const lines: TextLine[] = [];
+  const lineRe = /<line\b([^>]*)>([\s\S]*?)<\/line>/gi;
+  const wordRe = /<word\b([^>]*)>([\s\S]*?)<\/word>/gi;
+
+  let lineMatch: RegExpExecArray | null;
+  while ((lineMatch = lineRe.exec(xml)) !== null) {
+    const lineAttrs = lineMatch[1];
+    const lineBody = lineMatch[2];
+    const words: TextWord[] = [];
+
+    wordRe.lastIndex = 0;
+    let wordMatch: RegExpExecArray | null;
+    while ((wordMatch = wordRe.exec(lineBody)) !== null) {
+      const attrs = wordMatch[1];
+      const text = decodeXmlEntities(wordMatch[2]);
+      if (!text) continue;
+
+      const xMin = Number.parseFloat(getXmlAttr(attrs, "xMin") ?? "");
+      const yMin = Number.parseFloat(getXmlAttr(attrs, "yMin") ?? "");
+      const xMax = Number.parseFloat(getXmlAttr(attrs, "xMax") ?? "");
+      const yMax = Number.parseFloat(getXmlAttr(attrs, "yMax") ?? "");
+      if (
+        !Number.isFinite(xMin) ||
+        !Number.isFinite(yMin) ||
+        !Number.isFinite(xMax) ||
+        !Number.isFinite(yMax)
+      ) {
+        continue;
+      }
+
+      words.push({
+        xMin: Math.max(0, xMin),
+        yMin: Math.max(0, yMin),
+        xMax: Math.max(xMin, xMax),
+        yMax: Math.max(yMin, yMax),
+        text,
+      });
+    }
+
+    if (words.length === 0) continue;
+
+    let lxMin = Number.parseFloat(getXmlAttr(lineAttrs, "xMin") ?? "");
+    let lyMin = Number.parseFloat(getXmlAttr(lineAttrs, "yMin") ?? "");
+    let lxMax = Number.parseFloat(getXmlAttr(lineAttrs, "xMax") ?? "");
+    let lyMax = Number.parseFloat(getXmlAttr(lineAttrs, "yMax") ?? "");
+
+    if (!Number.isFinite(lxMin)) lxMin = Math.min(...words.map((w) => w.xMin));
+    if (!Number.isFinite(lyMin)) lyMin = Math.min(...words.map((w) => w.yMin));
+    if (!Number.isFinite(lxMax)) lxMax = Math.max(...words.map((w) => w.xMax));
+    if (!Number.isFinite(lyMax)) lyMax = Math.max(...words.map((w) => w.yMax));
+
+    lines.push({
+      xMin: Math.max(0, lxMin),
+      yMin: Math.max(0, lyMin),
+      xMax: Math.max(lxMin, lxMax),
+      yMax: Math.max(lyMin, lyMax),
+      words,
+    });
+  }
+
+  return { page, widthPt, heightPt, lines };
+}
+
+export async function getPdfPageTextLayer(
+  docKey: string,
+  pdfPath: string,
+  pages: PageDimension[],
+  page: number,
+): Promise<PageTextLayer> {
+  const safePage = Math.max(1, Math.min(page, pages.length));
+  const dim = pages[safePage - 1] ?? { page: safePage, widthPt: 595.28, heightPt: 841.89 };
+  const cacheKey = `${docKey}|${safePage}`;
+
+  const cached = textLayerCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const existing = inFlightTextLayers.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = execFileAsync(
+    getPdftotextCommand(),
+    ["-bbox-layout", "-f", String(safePage), "-l", String(safePage), pdfPath, "-"],
+    { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 },
+  )
+    .then(({ stdout }) => {
+      const parsed = parseBboxLayoutXml(stdout, safePage, dim.widthPt, dim.heightPt);
+      textLayerCache.set(cacheKey, parsed);
+      return parsed;
+    })
+    .finally(() => {
+      inFlightTextLayers.delete(cacheKey);
+    });
+
+  inFlightTextLayers.set(cacheKey, promise);
+  return promise;
 }
 
 export async function getPdfPageText(pdfPath: string, page: number): Promise<string> {

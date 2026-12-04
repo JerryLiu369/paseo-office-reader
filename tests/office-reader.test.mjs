@@ -48,8 +48,18 @@ await esbuild.build({
 });
 
 const handlers = await import(bundlePath);
+const msComBundlePath = path.join(tmpRoot, "ms-com-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("server/ms-office-com.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: msComBundlePath,
+});
+
 const tools = await import(toolsBundlePath);
 const pdfRenderer = await import(pdfBundlePath);
+const msCom = await import(msComBundlePath);
 
 // Minimal pure-Node ZIP builder for synthetic .docx / .pptx / .xlsx fixtures
 function crc32(buf) {
@@ -307,6 +317,46 @@ test("3. Concurrent LibreOffice isolation (no profile lock crash)", async () => 
   assert.equal(resB.pageCount, 2);
 });
 
+test("5. pdftotext -bbox-layout text layer extraction, valid coordinates & LRU cache", async () => {
+  const docxPath = path.join(tmpRoot, "text-layer.docx");
+  createSampleDocx(docxPath, "Text Layer Heading", "Selectable words with spaces &amp; entities.");
+
+  const doc = await handlers.handleOpenDocument({ path: docxPath });
+  assert.equal(doc.mode, "pdf");
+
+  pdfRenderer.clearPdfTextLayerCache();
+  assert.equal(pdfRenderer.getPdfTextLayerCacheSize(), 0);
+
+  const layer1 = await handlers.handleGetPageTextLayer({ docId: doc.docId, page: 1 });
+  assert.equal(layer1.page, 1);
+  assert.equal(layer1.widthPt > 0, true);
+  assert.equal(layer1.heightPt > 0, true);
+  assert.equal(layer1.lines.length >= 2, true);
+
+  const allWords = layer1.lines.flatMap((l) => l.words);
+  assert.equal(allWords.length >= 6, true);
+  const joined = layer1.lines.map((l) => l.words.map((w) => w.text).join(" ")).join("\n");
+  assert.match(joined, /Text Layer Heading/);
+  assert.match(joined, /Selectable words with spaces & entities\./);
+
+  for (const w of allWords) {
+    assert.equal(w.xMin >= 0 && w.xMin <= w.xMax && w.xMax <= layer1.widthPt + 1, true);
+    assert.equal(w.yMin >= 0 && w.yMin <= w.yMax && w.yMax <= layer1.heightPt + 1, true);
+    assert.equal(w.text.length > 0, true);
+  }
+
+  const layer1Cached = await handlers.handleGetPageTextLayer({ docId: doc.docId, page: 1 });
+  assert.equal(layer1Cached.lines.length, layer1.lines.length);
+
+  const parsedSample = pdfRenderer.parseBboxLayoutXml(
+    "<page width=\"612\" height=\"792\"><line xMin=\"10\" yMin=\"20\" xMax=\"100\" yMax=\"34\"><word xMin=\"10\" yMin=\"20\" xMax=\"50\" yMax=\"34\">A &amp; B</word></line></page>",
+    1,
+    612,
+    792,
+  );
+  assert.equal(parsedSample.lines[0].words[0].text, "A & B");
+});
+
 test("4. Graceful fallback & lightweight preview when soffice is missing/fails", async () => {
   const docxFb = path.join(tmpRoot, "fallback.docx");
   const pptxFb = path.join(tmpRoot, "fallback.pptx");
@@ -333,5 +383,66 @@ test("4. Graceful fallback & lightweight preview when soffice is missing/fails",
     if (prevSoffice === undefined) delete process.env.PASEO_OFFICE_READER_SOFFICE;
     else process.env.PASEO_OFFICE_READER_SOFFICE = prevSoffice;
     tools.resetToolProbeCache();
+  }
+});
+
+
+test("6. Cross-platform binary candidate resolution & env overrides", () => {
+  assert.deepEqual(tools.getSofficeCandidates("linux", {}), ["soffice"]);
+  assert.deepEqual(tools.getSofficeCandidates("darwin", {}), [
+    "soffice",
+    "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+  ]);
+  assert.deepEqual(tools.getSofficeCandidates("win32", {}), [
+    "soffice",
+    "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
+    "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
+  ]);
+  assert.deepEqual(
+    tools.getSofficeCandidates("darwin", { OFFICE_READER_SOFFICE: "/custom/bin/soffice" }),
+    ["/custom/bin/soffice"],
+  );
+
+  assert.deepEqual(tools.getPopplerCandidates("pdftoppm", "linux", {}), ["pdftoppm"]);
+  assert.deepEqual(tools.getPopplerCandidates("pdftoppm", "darwin", {}), [
+    "pdftoppm",
+    "/opt/homebrew/bin/pdftoppm",
+    "/usr/local/bin/pdftoppm",
+  ]);
+  assert.deepEqual(
+    tools.getPopplerCandidates("pdftotext", "darwin", { OFFICE_READER_POPPLER_DIR: "/opt/poppler/bin" }),
+    ["/opt/poppler/bin/pdftotext"],
+  );
+  assert.deepEqual(
+    tools.getPopplerCandidates("pdfinfo", "win32", { OFFICE_READER_POPPLER_DIR: "C:\\poppler\\bin" }),
+    ["C:\\poppler\\bin\\pdfinfo.exe"],
+  );
+});
+
+test("7. Windows MS Office COM PowerShell script & non-Windows guard", async () => {
+  assert.equal(msCom.getMsOfficeComKind("report.docx"), "word");
+  assert.equal(msCom.getMsOfficeComKind("legacy.doc"), "word");
+  assert.equal(msCom.getMsOfficeComKind("deck.pptx"), "powerpoint");
+  assert.equal(msCom.getMsOfficeComKind("deck.ppt"), "powerpoint");
+  assert.equal(msCom.getMsOfficeComKind("sheet.xlsx"), null);
+
+  const wordScript = msCom.buildMsOfficeComScript("word");
+  assert.match(wordScript, /Word\.Application/);
+  assert.match(wordScript, /ExportAsFixedFormat/);
+  assert.match(wordScript, /finally/);
+  assert.match(wordScript, /ReleaseComObject/);
+  assert.match(wordScript, /\.Quit/);
+
+  const pptScript = msCom.buildMsOfficeComScript("powerpoint");
+  assert.match(pptScript, /PowerPoint\.Application/);
+  assert.match(pptScript, /SaveAs/);
+  assert.match(pptScript, /finally/);
+  assert.match(pptScript, /ReleaseComObject/);
+  assert.match(pptScript, /\.Quit/);
+
+  if (process.platform !== "win32") {
+    const res = await msCom.convertWithMsOfficeCom("a.docx", "a.pdf", 5000);
+    assert.equal(res.ok, false);
+    assert.match(res.reason, /only available on Windows/);
   }
 });

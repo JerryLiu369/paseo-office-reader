@@ -44,14 +44,11 @@ export function FallbackViewer({
           >
             <Icon name="AlertTriangle" size={13} color="#111111" />
             <Text style={{ color: "#111111", fontSize: 11, fontWeight: "700" }}>
-              已回退轻量预览 · LibreOffice 不可用/转换失败
+              已回退轻量预览
             </Text>
           </View>
           <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
             {fileName}
-          </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            {doc.parseMs}ms
           </Text>
         </View>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>

@@ -5,7 +5,7 @@ import type { OpenDocumentResult, PageDimension, SheetWindow } from "../shared/c
 import { convertWithLibreOffice, getCacheStats } from "./converter";
 import { parseXlsxWorkbook, sliceSheetWindow, type ParsedWorkbook } from "./excel-parser";
 import { extractFallbackPreview } from "./fallback-extractor";
-import { getPdfPageText, inspectPdf, renderPdfPage, searchPdfText } from "./pdf-renderer";
+import { getPdfPageText, getPdfPageTextLayer, inspectPdf, renderPdfPage, searchPdfText } from "./pdf-renderer";
 import { probeToolchain } from "./tools";
 
 type RegisteredDoc =
@@ -253,6 +253,14 @@ export async function handleGetPageText(input: { docId: string; page: number }) 
   }
   const text = await getPdfPageText(doc.pdfPath, input.page);
   return { page: input.page, text };
+}
+
+export async function handleGetPageTextLayer(input: { docId: string; page: number }) {
+  const doc = getDoc(input.docId);
+  if (doc.kind !== "pdf") {
+    throw new Error("当前文档不支持 PDF 文字层提取");
+  }
+  return getPdfPageTextLayer(doc.docId, doc.pdfPath, doc.pages, input.page);
 }
 
 export async function handleToolStatus() {

@@ -1,43 +1,88 @@
 # Paseo Office Reader (`paseo-office-reader`)
 
-A fast, clean-room, MIT-licensed document preview plugin for [Paseo](https://paseo.sh) supporting **PDF** (`.pdf`), **Word** (`.docx`, `.doc`), **Excel** (`.xlsx`, `.xls`), and **PowerPoint** (`.pptx`, `.ppt`).
+[简体中文](./README_zh.md)
 
-## Requirements
+A fast, native Office & PDF reader plugin for [Paseo](https://paseo.sh) supporting **PDF** (`.pdf`), **Word** (`.docx`, `.doc`), **Excel** (`.xlsx`, `.xls`), and **PowerPoint** (`.pptx`, `.ppt`).
 
-Office Reader uses native system binaries on the Paseo daemon host for high-fidelity, zero-WASM rendering:
+## Supported Formats
 
-- **LibreOffice** (`soffice`) — required for full-fidelity rendering of `.docx`, `.doc`, `.pptx`, `.ppt`, and `.xls`
-- **Poppler** (`pdfinfo`, `pdftoppm`, `pdftotext`) — required for fast C++ PDF page rendering and text search
+| Format | Extensions | Rendering / Parsing Engine |
+| :--- | :--- | :--- |
+| **PDF** | `.pdf` | Native Poppler (`pdfinfo`, `pdftoppm`, `pdftotext`) |
+| **Word** | `.docx`, `.doc` | LibreOffice (`soffice`) -> PDF + Poppler (Windows MS Office COM fallback; lightweight XML/text fallback) |
+| **Excel** | `.xlsx`, `.xls` | Native zero-dependency ZIP+XML parser for `.xlsx`; LibreOffice `.xlsx` conversion for `.xls` |
+| **PowerPoint** | `.pptx`, `.ppt` | LibreOffice (`soffice`) -> PDF + Poppler (Windows MS Office COM fallback; lightweight XML/text fallback) |
 
-> **Graceful Fallback:** If `soffice` is not installed, times out, or fails to convert a file, Office Reader displays a clear fallback badge (`已回退轻量预览 · LibreOffice 不可用/转换失败`) and automatically switches to a fast, lightweight XML/text structure preview. Native `.xlsx` parsing works without LibreOffice.
+## Architecture Highlights
 
-### Installing Dependencies (Ubuntu / Debian)
+- **Native LibreOffice + Poppler (Zero Heavy WASM)**: Uses native `soffice` and Poppler C++ binaries on the Paseo daemon host for accurate fonts, equations (OMML), tables, and slide layouts without bundling multi-megabyte WASM runtimes.
+- **Persistent Disk PDF Cache**: Converted PDFs are cached in `~/.paseo/cache/office-reader/` (256 MB LRU cap, keyed by `path + size + mtimeMs`) so reopening documents across daemon restarts is instant.
+- **Continuous Vertical Scroll + Lazy Viewport Loading + Adjacent Pre-Rendering**: Smooth continuous vertical page scrolling that renders visible pages on demand via `pdftoppm -jpeg` while pre-rendering adjacent pages (`N+1`, `N+2`, `N-1`) in the background using a 64-page in-memory LRU cache.
+- **Transparent Selectable Text Layer (`pdftotext -bbox-layout`)**: Overlays word-level bounding boxes aligned with each rendered page so users can drag-select and copy text directly from PDF, Word, and PowerPoint previews.
+- **Native High-Speed `.xlsx` Parser**: Zero-dependency ZIP + XML spreadsheet parser supporting sheet tabs, shared/inline strings, column widths, merged cells, and windowed row pagination without requiring LibreOffice.
+- **Automatic Lightweight Fallback with Explicit Badge**: If LibreOffice (`soffice`) is missing, times out, or fails to convert a file, Office Reader automatically switches to a fast XML/text structure preview and displays an explicit fallback badge in the viewer.
+
+## Requirements & Dependency Installation
+
+### Linux (Ubuntu / Debian)
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y libreoffice libreoffice-math poppler-utils fonts-noto-cjk
+sudo apt update
+sudo apt install -y libreoffice libreoffice-math poppler-utils fonts-noto-cjk
 ```
 
-## Architecture
-
-- **Word & PowerPoint (`.docx`, `.doc`, `.pptx`, `.ppt`)**:
-  - Converts to PDF via `soffice --headless --convert-to pdf` with isolated per-invocation `-env:UserInstallation=file:///tmp/office-reader-lo-<uuid>` profiles to prevent lock contention under concurrency.
-  - Persists converted PDFs in `~/.paseo/cache/office-reader/` indexed by `path + size + mtimeMs` with a 256 MB LRU disk cap — surviving daemon restarts for instant re-opening.
-- **PDF Rendering (`.pdf` & converted PDFs)**:
-  - Uses `pdfinfo` for page count/dimensions and `pdftoppm -jpeg` streaming to stdout.
-  - Server-side 64-page in-memory LRU cache + priority render queue (interactive page flips preempt low-priority background pre-rendering of `N+1`, `N+2`, `N-1`).
-  - Full-document search and single-page text copy via `pdftotext`.
-- **Excel (`.xlsx`, `.xls`)**:
-  - Zero-dependency native ZIP + XML parser for `.xlsx` (sheet tabs, shared strings, inline strings, column widths, merged cells, windowed row pagination).
-  - `.xls` falls back to LibreOffice `.xlsx` conversion (disk-cached) or lightweight text preview.
-
-## Installation
+### macOS
 
 ```bash
-git clone https://github.com/<your-org>/paseo-office-reader.git
+brew install --cask libreoffice
+brew install poppler
+```
+
+> Office Reader automatically probes `PATH` as well as `/Applications/LibreOffice.app/Contents/MacOS/soffice`, `/opt/homebrew/bin`, and `/usr/local/bin`.
+
+### Windows
+
+```powershell
+winget install TheDocumentFoundation.LibreOffice
+```
+
+Install Poppler for Windows (for example via `winget` or a Poppler release archive) and ensure `pdfinfo.exe`, `pdftoppm.exe`, and `pdftotext.exe` are in `PATH` or configured via `OFFICE_READER_POPPLER_DIR`.
+
+- Office Reader automatically probes `PATH`, `C:\Program Files\LibreOffice\program\soffice.exe`, and `C:\Program Files (x86)\LibreOffice\program\soffice.exe`.
+- **MS Office COM Fallback (Windows)**: When `soffice` is unavailable on Windows, Office Reader automatically attempts to export `.docx`/`.doc` and `.pptx`/`.ppt` to PDF via PowerShell COM automation (`Word.Application` / `PowerPoint.Application`) with strict timeouts and `try/finally` COM object cleanup, falling back to the lightweight preview if Microsoft Office is not installed or fails.
+
+> **Platform Testing Note:** Linux (`ubuntu` / `arm64` with LibreOffice + Poppler) is verified in production. The macOS and Windows path probing and Windows MS Office COM fallback paths are covered by unit tests on Linux, and have **not yet been tested on physical macOS or Windows machines**.
+
+### Optional Environment Variables
+
+| Variable | Description |
+| :--- | :--- |
+| `OFFICE_READER_SOFFICE` | Explicit path to the `soffice` binary |
+| `OFFICE_READER_POPPLER_DIR` | Directory containing `pdfinfo`, `pdftoppm`, and `pdftotext` |
+| `PASEO_OFFICE_READER_CACHE_DIR` | Custom disk cache directory (default: `~/.paseo/cache/office-reader`) |
+| `PASEO_OFFICE_READER_MAX_CACHE_BYTES` | Max disk cache size in bytes (default: `268435456` / 256 MB) |
+
+## Installing in Paseo
+
+### Option 1: Install from Local Directory (Recommended for Development)
+
+```bash
+git clone https://github.com/JerryLiu369/paseo-office-reader.git
 cd paseo-office-reader
 npm install
 paseo plugin install "$(pwd)"
+```
+
+### Option 2: Install via GitHub
+
+```bash
+paseo plugin add JerryLiu369/paseo-office-reader
+```
+
+Verify the plugin is running:
+
+```bash
+paseo plugin ls
 ```
 
 ## Development & Testing
@@ -49,4 +94,4 @@ npm test
 
 ## License
 
-MIT
+[MIT](./LICENSE) © 2026 JerryLiu369

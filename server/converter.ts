@@ -3,7 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { convertWithMsOfficeCom, getMsOfficeComKind } from "./ms-office-com";
 import { getSofficeCommand, probeToolchain } from "./tools";
 
 const execFileAsync = promisify(execFile);
@@ -122,8 +124,41 @@ export async function convertWithLibreOffice(
   }
 
   const task = (async (): Promise<ConvertResult> => {
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_CONVERT_TIMEOUT_MS;
     const tools = await probeToolchain();
     if (!tools.soffice.available) {
+      if (process.platform === "win32" && target === "pdf" && getMsOfficeComKind(inputPath)) {
+        const comId = randomUUID();
+        const comOutDir = await mkdtemp(path.join(tmpdir(), "office-reader-com-"));
+        const comOutPdf = path.join(comOutDir, `${comId}.pdf`);
+        try {
+          const comRes = await convertWithMsOfficeCom(inputPath, comOutPdf, timeoutMs);
+          if (comRes.ok) {
+            const tmpDest = `${cachedPath}.tmp-${comId}`;
+            try {
+              await rename(comOutPdf, tmpDest);
+            } catch {
+              await copyFile(comOutPdf, tmpDest);
+            }
+            await rename(tmpDest, cachedPath);
+            await enforceDiskLruLimit(cacheDir, getMaxCacheBytes());
+            return {
+              ok: true,
+              outputPath: cachedPath,
+              cacheHit: false,
+              convertMs: Date.now() - startedAt,
+            };
+          }
+          return {
+            ok: false,
+            reason: `LibreOffice (soffice) 不可用；${comRes.reason}`,
+            convertMs: Date.now() - startedAt,
+          };
+        } finally {
+          await rm(comOutDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
       return {
         ok: false,
         reason: "LibreOffice (soffice) 未安装或不在 PATH 中",
@@ -134,7 +169,6 @@ export async function convertWithLibreOffice(
     const loId = randomUUID();
     const loProfileDir = path.join(tmpdir(), `office-reader-lo-${loId}`);
     const outDir = await mkdtemp(path.join(tmpdir(), "office-reader-out-"));
-    const timeoutMs = options?.timeoutMs ?? DEFAULT_CONVERT_TIMEOUT_MS;
 
     try {
       await mkdir(loProfileDir, { recursive: true });
@@ -143,7 +177,7 @@ export async function convertWithLibreOffice(
         "--nologo",
         "--nodefault",
         "--nofirststartwizard",
-        `-env:UserInstallation=file://${loProfileDir}`,
+        `-env:UserInstallation=${pathToFileURL(loProfileDir).href}`,
         "--convert-to",
         target,
         "--outdir",

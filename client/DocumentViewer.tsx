@@ -1,10 +1,10 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Image, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
-import type { OpenDocumentResult } from "../shared/contracts";
-import { getPageTextRpc, renderPageRpc, searchPdfRpc } from "../shared/contracts";
+import type { OpenDocumentResult, PageDimension, PageTextLayer } from "../shared/contracts";
+import { getPageTextLayerRpc, getPageTextRpc, renderPageRpc, searchPdfRpc } from "../shared/contracts";
 
 type PdfDoc = Extract<OpenDocumentResult, { mode: "pdf" }>;
 type Theme = PluginHostProps["theme"];
@@ -13,12 +13,49 @@ interface CachedClientPage {
   dataUri: string;
   widthPt: number;
   heightPt: number;
-  cacheHit: boolean;
-  renderMs: number;
+}
+
+interface WebElementLike {
+  scrollIntoView?: (opts?: { behavior?: "smooth" | "auto"; block?: "start" | "center" | "end" }) => void;
+  dataset?: Record<string, string | undefined>;
+}
+
+interface IntersectionEntryLike {
+  target: WebElementLike;
+  isIntersecting: boolean;
+  intersectionRatio: number;
+}
+
+interface IntersectionObserverLike {
+  observe: (target: WebElementLike) => void;
+  unobserve: (target: WebElementLike) => void;
+  disconnect: () => void;
+}
+
+interface WebGlobalLike {
+  document?: {
+    getElementById?: (id: string) => unknown;
+    createElement?: (tag: string) => { id?: string; textContent?: string | null };
+    head?: { appendChild?: (node: unknown) => void };
+  };
+  IntersectionObserver?: new (
+    cb: (entries: IntersectionEntryLike[]) => void,
+    opts?: { root?: unknown; rootMargin?: string; threshold?: number | number[] },
+  ) => IntersectionObserverLike;
+  addEventListener?: (
+    t: string,
+    fn: (e: { key?: string; target?: { tagName?: string } | null; preventDefault?: () => void }) => void,
+  ) => void;
+  removeEventListener?: (
+    t: string,
+    fn: (e: { key?: string; target?: { tagName?: string } | null; preventDefault?: () => void }) => void,
+  ) => void;
 }
 
 const ZOOM_LEVELS = [0.75, 1.0, 1.25, 1.5, 2.0] as const;
-const MAX_CLIENT_CACHE = 24;
+const MAX_CLIENT_IMAGE_CACHE = 32;
+const MAX_CLIENT_TEXT_CACHE = 32;
+const LAZY_WINDOW_RADIUS = 2;
 
 function dpiForZoom(zoom: number): number {
   if (zoom <= 0.75) return 110;
@@ -27,6 +64,290 @@ function dpiForZoom(zoom: number): number {
   if (zoom <= 1.5) return 200;
   return 240;
 }
+
+function lruPut<V>(cache: Map<string, V>, key: string, val: V, maxEntries: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, val);
+}
+
+const SelectableTextOverlay = memo(function SelectableTextOverlay({
+  textLayer,
+  displayWidth,
+  displayHeight,
+}: {
+  textLayer: PageTextLayer;
+  displayWidth: number;
+  displayHeight: number;
+}) {
+  if (Platform.OS !== "web" || textLayer.lines.length === 0) return null;
+
+  const pageW = Math.max(1, textLayer.widthPt);
+  const pageH = Math.max(1, textLayer.heightPt);
+
+  return createElement(
+    "div",
+    {
+      className: "office-reader-text-layer",
+      style: {
+        position: "absolute",
+        inset: 0,
+        overflow: "hidden",
+        pointerEvents: "auto",
+        userSelect: "text",
+        WebkitUserSelect: "text",
+        cursor: "text",
+      },
+    },
+    textLayer.lines.map((line, li) => {
+      const lineW = Math.max(0.5, line.xMax - line.xMin);
+      const lineH = Math.max(0.5, line.yMax - line.yMin);
+      const lineLeftPct = (line.xMin / pageW) * 100;
+      const lineTopPct = (line.yMin / pageH) * 100;
+      const lineWidthPct = (lineW / pageW) * 100;
+      const lineHeightPct = (lineH / pageH) * 100;
+
+      return createElement(
+        "div",
+        {
+          key: li,
+          style: {
+            position: "absolute",
+            left: `${lineLeftPct}%`,
+            top: `${lineTopPct}%`,
+            width: `${lineWidthPct}%`,
+            height: `${lineHeightPct}%`,
+            pointerEvents: "auto",
+          },
+        },
+        line.words.map((w, wi) => {
+          const wordLeftPct = ((w.xMin - line.xMin) / lineW) * 100;
+          const wordTopPct = ((w.yMin - line.yMin) / lineH) * 100;
+          const wordWidthPct = ((w.xMax - w.xMin) / lineW) * 100;
+          const wordHeightPct = ((w.yMax - w.yMin) / lineH) * 100;
+          const wordHeightPx = ((w.yMax - w.yMin) / pageH) * displayHeight;
+          const fontSizePx = Math.max(6, wordHeightPx * 0.82);
+          const content = wi < line.words.length - 1 ? `${w.text} ` : w.text;
+
+          return createElement(
+            "span",
+            {
+              key: wi,
+              style: {
+                position: "absolute",
+                left: `${wordLeftPct}%`,
+                top: `${wordTopPct}%`,
+                width: `${wordWidthPct}%`,
+                height: `${wordHeightPct}%`,
+                fontSize: `${fontSizePx}px`,
+                lineHeight: `${Math.max(6, wordHeightPx)}px`,
+                color: "transparent",
+                whiteSpace: "pre",
+                overflow: "visible",
+                fontFamily: "sans-serif",
+                userSelect: "text",
+                WebkitUserSelect: "text",
+              },
+            },
+            content,
+          );
+        }),
+      );
+    }),
+  );
+});
+
+const PageSlot = memo(function PageSlot({
+  docId,
+  pageCount,
+  dim,
+  dpi,
+  displayWidth,
+  displayHeight,
+  isNearViewport,
+  isVisible,
+  theme,
+  imageCacheRef,
+  textCacheRef,
+  renderPage,
+  getPageTextLayer,
+  registerNode,
+}: {
+  docId: string;
+  pageCount: number;
+  dim: PageDimension;
+  dpi: number;
+  displayWidth: number;
+  displayHeight: number;
+  isNearViewport: boolean;
+  isVisible: boolean;
+  theme: Theme;
+  imageCacheRef: React.MutableRefObject<Map<string, CachedClientPage>>;
+  textCacheRef: React.MutableRefObject<Map<string, PageTextLayer>>;
+  renderPage: (input: { docId: string; page: number; dpi: number; prefetch: boolean }) => Promise<CachedClientPage>;
+  getPageTextLayer: (input: { docId: string; page: number }) => Promise<PageTextLayer>;
+  registerNode: (page: number, node: unknown) => void;
+}) {
+  const imageKey = `${docId}|${dim.page}|${dpi}`;
+  const textKey = `${docId}|${dim.page}`;
+
+  const [pageData, setPageData] = useState<CachedClientPage | null>(() => imageCacheRef.current.get(imageKey) ?? null);
+  const [textLayer, setTextLayer] = useState<PageTextLayer | null>(() => textCacheRef.current.get(textKey) ?? null);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPageData(imageCacheRef.current.get(imageKey) ?? null);
+    setError(null);
+  }, [imageKey, imageCacheRef]);
+
+  useEffect(() => {
+    setTextLayer(textCacheRef.current.get(textKey) ?? null);
+  }, [textKey, textCacheRef]);
+
+  useEffect(() => {
+    if (!isNearViewport) return;
+    let cancelled = false;
+    const cached = imageCacheRef.current.get(imageKey);
+    if (cached) {
+      setPageData(cached);
+      setLoading(false);
+      setError(null);
+      if (isVisible) {
+        void renderPage({ docId, page: dim.page, dpi, prefetch: true }).catch(() => {});
+      }
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    void renderPage({ docId, page: dim.page, dpi, prefetch: isVisible })
+      .then((res) => {
+        if (cancelled) return;
+        const entry: CachedClientPage = {
+          dataUri: res.dataUri,
+          widthPt: res.widthPt,
+          heightPt: res.heightPt,
+        };
+        lruPut(imageCacheRef.current, imageKey, entry, MAX_CLIENT_IMAGE_CACHE);
+        setPageData(entry);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isNearViewport, isVisible, docId, dim.page, dpi, imageKey, imageCacheRef, renderPage]);
+
+  useEffect(() => {
+    if (!isNearViewport) return;
+    if (Platform.OS !== "web") return;
+    const cached = textCacheRef.current.get(textKey);
+    if (cached) {
+      setTextLayer(cached);
+      return;
+    }
+
+    let cancelled = false;
+    void getPageTextLayer({ docId, page: dim.page })
+      .then((res) => {
+        if (cancelled) return;
+        lruPut(textCacheRef.current, textKey, res, MAX_CLIENT_TEXT_CACHE);
+        setTextLayer(res);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isNearViewport, docId, dim.page, textKey, textCacheRef, getPageTextLayer]);
+
+  const setRef = useCallback(
+    (node: unknown) => {
+      registerNode(dim.page, node);
+    },
+    [dim.page, registerNode],
+  );
+
+  return (
+    <View
+      ref={setRef as never}
+      style={{
+        alignItems: "center",
+        marginBottom: 16,
+      }}
+    >
+      <View
+        style={{
+          width: displayWidth,
+          height: displayHeight,
+          backgroundColor: "#ffffff",
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          overflow: "hidden",
+          justifyContent: "center",
+          alignItems: "center",
+          position: "relative",
+        }}
+      >
+        {isNearViewport && pageData ? (
+          Platform.OS === "web" ? (
+            <>
+              {createElement("img", {
+                src: pageData.dataUri,
+                alt: `Page ${dim.page}`,
+                draggable: false,
+                style: {
+                  width: `${displayWidth}px`,
+                  height: `${displayHeight}px`,
+                  display: "block",
+                  objectFit: "contain",
+                  userSelect: "none",
+                  WebkitUserSelect: "none",
+                  pointerEvents: "none",
+                },
+              })}
+              {textLayer && (
+                <SelectableTextOverlay
+                  textLayer={textLayer}
+                  displayWidth={displayWidth}
+                  displayHeight={displayHeight}
+                />
+              )}
+            </>
+          ) : (
+            <Image
+              source={{ uri: pageData.dataUri }}
+              style={{ width: displayWidth, height: displayHeight }}
+              resizeMode="contain"
+            />
+          )
+        ) : isNearViewport && loading ? (
+          <View style={{ gap: 8, alignItems: "center" }}>
+            <ActivityIndicator size="small" color={theme.colors.accent} />
+            <Text style={{ color: "#666666", fontSize: 12 }}>正在渲染第 {dim.page} 页...</Text>
+          </View>
+        ) : isNearViewport && error ? (
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 13, padding: 16 }}>{error}</Text>
+        ) : null}
+      </View>
+
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, marginTop: 6 }}>
+        {dim.page} / {pageCount}
+      </Text>
+    </View>
+  );
+});
 
 export function DocumentViewer({
   doc,
@@ -42,6 +363,7 @@ export function DocumentViewer({
   const renderPage = useRpc(renderPageRpc);
   const searchPdf = useRpc(searchPdfRpc);
   const getPageText = useRpc(getPageTextRpc);
+  const getPageTextLayer = useRpc(getPageTextLayerRpc);
   const toast = useToast();
   const { width: windowWidth } = useWindowDimensions();
 
@@ -54,83 +376,124 @@ export function DocumentViewer({
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<Array<{ page: number; snippet: string }>>([]);
   const [searchTotal, setSearchTotal] = useState<number | null>(null);
-
-  const [pageData, setPageData] = useState<CachedClientPage | null>(null);
-  const [loadingPage, setLoadingPage] = useState(true);
-  const [pageError, setPageError] = useState<string | null>(null);
   const [thumbMap, setThumbMap] = useState<Record<number, string>>({});
+  const [visibleRange, setVisibleRange] = useState<{ min: number; max: number }>({ min: 1, max: 1 });
 
-  const clientCacheRef = useRef<Map<string, CachedClientPage>>(new Map());
+  const imageCacheRef = useRef<Map<string, CachedClientPage>>(new Map());
+  const textCacheRef = useRef<Map<string, PageTextLayer>>(new Map());
+  const pageNodesRef = useRef<Map<number, WebElementLike>>(new Map());
+  const visiblePagesRef = useRef<Set<number>>(new Set());
+  const observerRef = useRef<IntersectionObserverLike | null>(null);
+  const scrollContainerRef = useRef<unknown>(null);
+  const inputFocusedRef = useRef(false);
+
   const zoom = ZOOM_LEVELS[zoomIdx];
   const dpi = dpiForZoom(zoom);
+
+  // Inject ::selection style once on web for crisp translucent blue highlight
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const g = globalThis as unknown as WebGlobalLike;
+    const docObj = g.document;
+    if (!docObj?.getElementById || !docObj.createElement || !docObj.head?.appendChild) return;
+    const styleId = "office-reader-text-layer-style";
+    if (docObj.getElementById(styleId)) return;
+    const styleEl = docObj.createElement("style");
+    styleEl.id = styleId;
+    styleEl.textContent = `
+      .office-reader-text-layer {
+        user-select: text;
+        -webkit-user-select: text;
+      }
+      .office-reader-text-layer ::selection {
+        background: rgba(59, 130, 246, 0.32);
+        color: transparent;
+      }
+      .office-reader-text-layer ::-moz-selection {
+        background: rgba(59, 130, 246, 0.32);
+        color: transparent;
+      }
+    `;
+    docObj.head.appendChild(styleEl);
+  }, []);
 
   useEffect(() => {
     setCurrentPage(1);
     setPageInput("1");
-    setPageData(null);
+    setVisibleRange({ min: 1, max: Math.min(doc.pageCount, 2) });
     setThumbMap({});
     setSearchResults([]);
     setSearchTotal(null);
-    clientCacheRef.current.clear();
-  }, [doc.docId]);
+    imageCacheRef.current.clear();
+    textCacheRef.current.clear();
+    visiblePagesRef.current.clear();
+  }, [doc.docId, doc.pageCount]);
 
-  const putClientCache = useCallback((key: string, val: CachedClientPage) => {
-    const cache = clientCacheRef.current;
-    if (cache.has(key)) cache.delete(key);
-    else if (cache.size >= MAX_CLIENT_CACHE) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
-    }
-    cache.set(key, val);
-  }, []);
-
+  // Setup IntersectionObserver for continuous scroll lazy-loading & active page tracking
   useEffect(() => {
-    let cancelled = false;
-    const key = `${doc.docId}|${currentPage}|${dpi}`;
-    const cached = clientCacheRef.current.get(key);
+    if (Platform.OS !== "web") return;
+    const g = globalThis as unknown as WebGlobalLike;
+    if (typeof g.IntersectionObserver !== "function") return;
 
-    if (cached) {
-      setPageData(cached);
-      setLoadingPage(false);
-      setPageError(null);
-      if (currentPage + 1 <= doc.pageCount) {
-        const nextKey = `${doc.docId}|${currentPage + 1}|${dpi}`;
-        if (!clientCacheRef.current.has(nextKey)) {
-          void renderPage({ docId: doc.docId, page: currentPage + 1, dpi, prefetch: true })
-            .then((res) => putClientCache(nextKey, res))
-            .catch(() => {});
-        }
-      }
-      return;
-    }
-
-    setLoadingPage(true);
-    setPageError(null);
-    void renderPage({ docId: doc.docId, page: currentPage, dpi, prefetch: true })
-      .then((res) => {
-        if (cancelled) return;
-        putClientCache(key, res);
-        setPageData(res);
-        setLoadingPage(false);
-        if (currentPage + 1 <= doc.pageCount) {
-          const nextKey = `${doc.docId}|${currentPage + 1}|${dpi}`;
-          if (!clientCacheRef.current.has(nextKey)) {
-            void renderPage({ docId: doc.docId, page: currentPage + 1, dpi, prefetch: false })
-              .then((nextRes) => putClientCache(nextKey, nextRes))
-              .catch(() => {});
+    const observer = new g.IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const pageStr = entry.target.dataset?.page;
+          const pageNum = pageStr ? Number.parseInt(pageStr, 10) : NaN;
+          if (!Number.isFinite(pageNum)) continue;
+          if (entry.isIntersecting) {
+            visiblePagesRef.current.add(pageNum);
+          } else {
+            visiblePagesRef.current.delete(pageNum);
           }
         }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setPageError(err instanceof Error ? err.message : String(err));
-        setLoadingPage(false);
-      });
+
+        if (visiblePagesRef.current.size > 0) {
+          const sorted = Array.from(visiblePagesRef.current).sort((a, b) => a - b);
+          const min = sorted[0];
+          const max = sorted[sorted.length - 1];
+          setVisibleRange((prev) => (prev.min === min && prev.max === max ? prev : { min, max }));
+          setCurrentPage((prev) => {
+            if (prev === min) return prev;
+            if (!inputFocusedRef.current) {
+              setPageInput(String(min));
+            }
+            return min;
+          });
+        }
+      },
+      {
+        root: scrollContainerRef.current ?? null,
+        rootMargin: "120px 0px",
+        threshold: [0, 0.15, 0.5],
+      },
+    );
+
+    observerRef.current = observer;
+    for (const [page, node] of pageNodesRef.current.entries()) {
+      if (node.dataset) node.dataset.page = String(page);
+      observer.observe(node);
+    }
 
     return () => {
-      cancelled = true;
+      observer.disconnect();
+      observerRef.current = null;
     };
-  }, [doc.docId, doc.pageCount, currentPage, dpi, renderPage, putClientCache]);
+  }, [doc.docId]);
+
+  const registerPageNode = useCallback((page: number, node: unknown) => {
+    const prev = pageNodesRef.current.get(page);
+    if (prev && prev !== node) {
+      observerRef.current?.unobserve(prev);
+      pageNodesRef.current.delete(page);
+    }
+    if (node) {
+      const el = node as WebElementLike;
+      if (el.dataset) el.dataset.page = String(page);
+      pageNodesRef.current.set(page, el);
+      observerRef.current?.observe(el);
+    }
+  }, []);
 
   // Lazy load visible thumbnails around currentPage when thumbnail panel is open
   useEffect(() => {
@@ -157,6 +520,11 @@ export function DocumentViewer({
       const clamped = Math.max(1, Math.min(doc.pageCount, next));
       setCurrentPage(clamped);
       setPageInput(String(clamped));
+      setVisibleRange({ min: clamped, max: clamped });
+      const node = pageNodesRef.current.get(clamped);
+      if (node?.scrollIntoView) {
+        node.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
     },
     [doc.pageCount],
   );
@@ -164,10 +532,7 @@ export function DocumentViewer({
   // Web keyboard navigation
   useEffect(() => {
     if (Platform.OS !== "web") return;
-    const g = globalThis as unknown as {
-      addEventListener?: (t: string, fn: (e: { key?: string; target?: { tagName?: string } | null; preventDefault?: () => void }) => void) => void;
-      removeEventListener?: (t: string, fn: (e: { key?: string; target?: { tagName?: string } | null; preventDefault?: () => void }) => void) => void;
-    };
+    const g = globalThis as unknown as WebGlobalLike;
     if (typeof g.addEventListener !== "function" || typeof g.removeEventListener !== "function") return;
     const onKeyDown = (e: { key?: string; target?: { tagName?: string } | null; preventDefault?: () => void }) => {
       const tag = e.target?.tagName;
@@ -222,16 +587,21 @@ export function DocumentViewer({
     }
   };
 
-  const currentDim = doc.pages[currentPage - 1] ?? { page: currentPage, widthPt: 595.28, heightPt: 841.89 };
   const availableWidth = Math.max(280, windowWidth - (showThumbs && !compact ? 220 : 48));
   const baseWidth = Math.min(availableWidth, 860);
-  const displayWidth = Math.round(baseWidth * zoom);
-  const displayHeight = Math.round(displayWidth * (currentDim.heightPt / currentDim.widthPt));
 
-  const engineLabel = useMemo(() => {
-    if (doc.sourceFormat === "pdf") return "Poppler";
-    return doc.cacheHit ? "LibreOffice · 磁盘缓存命中" : `LibreOffice · ${(doc.convertMs / 1000).toFixed(1)}s`;
-  }, [doc.sourceFormat, doc.cacheHit, doc.convertMs]);
+  const windowMin = Math.max(1, visibleRange.min - LAZY_WINDOW_RADIUS);
+  const windowMax = Math.min(doc.pageCount, visibleRange.max + LAZY_WINDOW_RADIUS);
+
+  const pageLayouts = useMemo(
+    () =>
+      doc.pages.map((p) => {
+        const displayWidth = Math.round(baseWidth * zoom);
+        const displayHeight = Math.round(displayWidth * (p.heightPt / p.widthPt));
+        return { dim: p, displayWidth, displayHeight };
+      }),
+    [doc.pages, baseWidth, zoom],
+  );
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -250,7 +620,7 @@ export function DocumentViewer({
           borderBottomColor: theme.colors.border,
         }}
       >
-        {/* Left: format + engine badge */}
+        {/* Left: format + filename (no engine/cache debug badges) */}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
           <View
             style={{
@@ -269,7 +639,6 @@ export function DocumentViewer({
               {fileName}
             </Text>
           )}
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{engineLabel}</Text>
         </View>
 
         {/* Center: page navigation */}
@@ -292,8 +661,17 @@ export function DocumentViewer({
             <TextInput
               value={pageInput}
               onChangeText={setPageInput}
-              onSubmitEditing={handleJumpSubmit}
-              onBlur={handleJumpSubmit}
+              onFocus={() => {
+                inputFocusedRef.current = true;
+              }}
+              onSubmitEditing={() => {
+                inputFocusedRef.current = false;
+                handleJumpSubmit();
+              }}
+              onBlur={() => {
+                inputFocusedRef.current = false;
+                handleJumpSubmit();
+              }}
               keyboardType="numeric"
               style={{
                 width: 44,
@@ -471,7 +849,7 @@ export function DocumentViewer({
         </View>
       )}
 
-      {/* Body: Optional Thumbnails + Main Page */}
+      {/* Body: Optional Thumbnails + Continuous Vertical Scroll Pages */}
       <View style={{ flex: 1, flexDirection: "row" }}>
         {showThumbs && (
           <View
@@ -533,45 +911,42 @@ export function DocumentViewer({
           </View>
         )}
 
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: compact ? 10 : 20, alignItems: "center" }}>
+        <ScrollView
+          ref={scrollContainerRef as never}
+          style={{ flex: 1 }}
+          contentContainerStyle={{
+            paddingVertical: compact ? 10 : 20,
+            paddingHorizontal: compact ? 8 : 16,
+            alignItems: "center",
+          }}
+        >
           <ScrollView horizontal={zoom > 1.0} contentContainerStyle={{ alignItems: "center" }}>
-            <View
-              style={{
-                width: displayWidth,
-                height: displayHeight,
-                backgroundColor: "#ffffff",
-                borderRadius: 4,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                overflow: "hidden",
-                justifyContent: "center",
-                alignItems: "center",
-              }}
-            >
-              {pageData ? (
-                <Image
-                  source={{ uri: pageData.dataUri }}
-                  style={{ width: displayWidth, height: displayHeight }}
-                  resizeMode="contain"
-                />
-              ) : loadingPage ? (
-                <View style={{ gap: 8, alignItems: "center" }}>
-                  <ActivityIndicator size="small" color={theme.colors.accent} />
-                  <Text style={{ color: "#666666", fontSize: 12 }}>正在渲染第 {currentPage} 页...</Text>
-                </View>
-              ) : (
-                <Text style={{ color: theme.colors.statusDanger, fontSize: 13, padding: 16 }}>
-                  {pageError || "页面渲染失败"}
-                </Text>
-              )}
+            <View style={{ alignItems: "center" }}>
+              {pageLayouts.map(({ dim, displayWidth, displayHeight }) => {
+                const isNearViewport = dim.page >= windowMin && dim.page <= windowMax;
+                const isVisible = dim.page >= visibleRange.min && dim.page <= visibleRange.max;
+                return (
+                  <PageSlot
+                    key={dim.page}
+                    docId={doc.docId}
+                    pageCount={doc.pageCount}
+                    dim={dim}
+                    dpi={dpi}
+                    displayWidth={displayWidth}
+                    displayHeight={displayHeight}
+                    isNearViewport={isNearViewport}
+                    isVisible={isVisible}
+                    theme={theme}
+                    imageCacheRef={imageCacheRef}
+                    textCacheRef={textCacheRef}
+                    renderPage={renderPage}
+                    getPageTextLayer={getPageTextLayer}
+                    registerNode={registerPageNode}
+                  />
+                );
+              })}
             </View>
           </ScrollView>
-          {pageData && (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, marginTop: 8 }}>
-              第 {currentPage} / {doc.pageCount} 页 · {dpi} DPI ·{" "}
-              {pageData.cacheHit ? "内存缓存命中" : `渲染 ${pageData.renderMs}ms`}
-            </Text>
-          )}
         </ScrollView>
       </View>
     </View>

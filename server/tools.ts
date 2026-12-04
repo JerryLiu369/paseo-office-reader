@@ -1,7 +1,10 @@
 import { execFile } from "node:child_process";
+import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+
+export type PopplerToolName = "pdfinfo" | "pdftoppm" | "pdftotext";
 
 export interface ToolProbe {
   available: boolean;
@@ -14,6 +17,58 @@ export interface ToolchainStatus {
   pdftoppm: ToolProbe;
   pdfinfo: ToolProbe;
   pdftotext: ToolProbe;
+}
+
+function joinForPlatform(dir: string, file: string, platform: NodeJS.Platform): string {
+  return platform === "win32" ? path.win32.join(dir, file) : path.posix.join(dir, file);
+}
+
+export function getSofficeCandidates(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const override = env.OFFICE_READER_SOFFICE || env.PASEO_OFFICE_READER_SOFFICE;
+  if (override && override.trim()) {
+    return [override.trim()];
+  }
+
+  const candidates = ["soffice"];
+  if (platform === "darwin") {
+    candidates.push("/Applications/LibreOffice.app/Contents/MacOS/soffice");
+  } else if (platform === "win32") {
+    candidates.push(
+      "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
+      "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
+    );
+  }
+  return candidates;
+}
+
+export function getPopplerCandidates(
+  tool: PopplerToolName,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const specificKey = `PASEO_OFFICE_READER_${tool.toUpperCase()}`;
+  const specificOverride = env[specificKey];
+  if (specificOverride && specificOverride.trim()) {
+    return [specificOverride.trim()];
+  }
+
+  const popplerDir = env.OFFICE_READER_POPPLER_DIR || env.PASEO_OFFICE_READER_POPPLER_DIR;
+  const binName = platform === "win32" ? `${tool}.exe` : tool;
+  if (popplerDir && popplerDir.trim()) {
+    return [joinForPlatform(popplerDir.trim(), binName, platform)];
+  }
+
+  const candidates: string[] = [tool];
+  if (platform === "darwin") {
+    candidates.push(
+      joinForPlatform("/opt/homebrew/bin", tool, platform),
+      joinForPlatform("/usr/local/bin", tool, platform),
+    );
+  }
+  return candidates;
 }
 
 async function probeBinary(command: string, args: string[]): Promise<ToolProbe> {
@@ -30,23 +85,55 @@ async function probeBinary(command: string, args: string[]): Promise<ToolProbe> 
   }
 }
 
-let cachedTools: { status: ToolchainStatus; checkedAt: number } | null = null;
+async function probeCandidates(candidates: string[], args: string[]): Promise<ToolProbe> {
+  for (const candidate of candidates) {
+    const res = await probeBinary(candidate, args);
+    if (res.available) return res;
+  }
+  return { available: false, version: null, command: candidates[0] ?? "" };
+}
+
+let cachedTools: { status: ToolchainStatus; checkedAt: number; envSig: string } | null = null;
 const PROBE_TTL_MS = 30_000;
 
+function getEnvSignature(): string {
+  return [
+    process.env.OFFICE_READER_SOFFICE || "",
+    process.env.PASEO_OFFICE_READER_SOFFICE || "",
+    process.env.OFFICE_READER_POPPLER_DIR || "",
+    process.env.PASEO_OFFICE_READER_POPPLER_DIR || "",
+    process.env.PASEO_OFFICE_READER_PDFTOPPM || "",
+    process.env.PASEO_OFFICE_READER_PDFINFO || "",
+    process.env.PASEO_OFFICE_READER_PDFTOTEXT || "",
+  ].join("|");
+}
+
 export function getSofficeCommand(): string {
-  return process.env.PASEO_OFFICE_READER_SOFFICE || "soffice";
+  if (cachedTools && cachedTools.envSig === getEnvSignature() && cachedTools.status.soffice.available) {
+    return cachedTools.status.soffice.command;
+  }
+  return getSofficeCandidates()[0];
 }
 
 export function getPdftoppmCommand(): string {
-  return process.env.PASEO_OFFICE_READER_PDFTOPPM || "pdftoppm";
+  if (cachedTools && cachedTools.envSig === getEnvSignature() && cachedTools.status.pdftoppm.available) {
+    return cachedTools.status.pdftoppm.command;
+  }
+  return getPopplerCandidates("pdftoppm")[0];
 }
 
 export function getPdfinfoCommand(): string {
-  return process.env.PASEO_OFFICE_READER_PDFINFO || "pdfinfo";
+  if (cachedTools && cachedTools.envSig === getEnvSignature() && cachedTools.status.pdfinfo.available) {
+    return cachedTools.status.pdfinfo.command;
+  }
+  return getPopplerCandidates("pdfinfo")[0];
 }
 
 export function getPdftotextCommand(): string {
-  return process.env.PASEO_OFFICE_READER_PDFTOTEXT || "pdftotext";
+  if (cachedTools && cachedTools.envSig === getEnvSignature() && cachedTools.status.pdftotext.available) {
+    return cachedTools.status.pdftotext.command;
+  }
+  return getPopplerCandidates("pdftotext")[0];
 }
 
 export function resetToolProbeCache(): void {
@@ -55,18 +142,26 @@ export function resetToolProbeCache(): void {
 
 export async function probeToolchain(force = false): Promise<ToolchainStatus> {
   const now = Date.now();
-  if (!force && cachedTools && now - cachedTools.checkedAt < PROBE_TTL_MS && !process.env.PASEO_OFFICE_READER_SOFFICE) {
+  const envSig = getEnvSignature();
+  if (
+    !force &&
+    cachedTools &&
+    cachedTools.envSig === envSig &&
+    now - cachedTools.checkedAt < PROBE_TTL_MS &&
+    !process.env.OFFICE_READER_SOFFICE &&
+    !process.env.PASEO_OFFICE_READER_SOFFICE
+  ) {
     return cachedTools.status;
   }
 
   const [soffice, pdftoppm, pdfinfo, pdftotext] = await Promise.all([
-    probeBinary(getSofficeCommand(), ["--version"]),
-    probeBinary(getPdftoppmCommand(), ["-v"]),
-    probeBinary(getPdfinfoCommand(), ["-v"]),
-    probeBinary(getPdftotextCommand(), ["-v"]),
+    probeCandidates(getSofficeCandidates(), ["--version"]),
+    probeCandidates(getPopplerCandidates("pdftoppm"), ["-v"]),
+    probeCandidates(getPopplerCandidates("pdfinfo"), ["-v"]),
+    probeCandidates(getPopplerCandidates("pdftotext"), ["-v"]),
   ]);
 
   const status: ToolchainStatus = { soffice, pdftoppm, pdfinfo, pdftotext };
-  cachedTools = { status, checkedAt: now };
+  cachedTools = { status, checkedAt: now, envSig };
   return status;
 }

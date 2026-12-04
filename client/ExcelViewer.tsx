@@ -101,7 +101,7 @@ export function ExcelViewer({
             </Text>
           )}
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            原生解析 {doc.parseMs}ms · {windowData.totalRows} 行 × {windowData.totalCols} 列
+            {windowData.totalRows} 行 × {windowData.totalCols} 列
           </Text>
         </View>
 

@@ -7,6 +7,22 @@ export const PageDimensionSchema = z.object({
   heightPt: z.number().positive(),
 });
 
+export const TextWordSchema = z.object({
+  xMin: z.number(),
+  yMin: z.number(),
+  xMax: z.number(),
+  yMax: z.number(),
+  text: z.string(),
+});
+
+export const TextLineSchema = z.object({
+  xMin: z.number(),
+  yMin: z.number(),
+  xMax: z.number(),
+  yMax: z.number(),
+  words: z.array(TextWordSchema),
+});
+
 export const SheetSummarySchema = z.object({
   name: z.string(),
   index: z.number().int().min(0),
@@ -76,6 +92,8 @@ export const OpenDocumentResultSchema = z.discriminatedUnion("mode", [
 
 export type OpenDocumentResult = z.infer<typeof OpenDocumentResultSchema>;
 export type PageDimension = z.infer<typeof PageDimensionSchema>;
+export type TextWord = z.infer<typeof TextWordSchema>;
+export type TextLine = z.infer<typeof TextLineSchema>;
 export type SheetSummary = z.infer<typeof SheetSummarySchema>;
 export type SheetWindow = z.infer<typeof SheetWindowSchema>;
 export type FallbackSection = z.infer<typeof FallbackSectionSchema>;
@@ -146,6 +164,27 @@ export const getPageTextRpc = defineRpc({
     text: z.string(),
   }),
 });
+
+export const getPageTextLayerRpc = defineRpc({
+  name: "office-reader.get-page-text-layer",
+  input: z.object({
+    docId: z.string().min(1),
+    page: z.number().int().min(1),
+  }),
+  output: z.object({
+    page: z.number().int().min(1),
+    widthPt: z.number().positive(),
+    heightPt: z.number().positive(),
+    lines: z.array(TextLineSchema),
+  }),
+});
+
+export type PageTextLayer = {
+  page: number;
+  widthPt: number;
+  heightPt: number;
+  lines: TextLine[];
+};
 
 export const toolStatusRpc = defineRpc({
   name: "office-reader.tool-status",

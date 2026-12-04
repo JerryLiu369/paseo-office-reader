@@ -92,6 +92,23 @@ npm run typecheck
 npm test
 ```
 
+## 对比与常见问题（FAQ）
+
+### 原生 LibreOffice + Poppler vs. 重型 WASM 方案
+
+| 对比维度 | Paseo Office Reader（原生方案） | 重型浏览器 / WASM 方案 |
+| :--- | :--- | :--- |
+| **行内公式与复杂版式** | 原生 `soffice` + `libreoffice-math` 完整还原 OMML 公式、复杂表格与幻灯片排版 | 常丢失或错位渲染 OMML 公式与中文字体 |
+| **插件体积与内存** | 插件极轻量，渲染由宿主机 C++ 二进制工具链承担 | 需在前端打包 10–40 MB 的 WASM 运行时 |
+| **持久化磁盘缓存** | 转换后的 PDF 缓存于 `~/.paseo/cache/office-reader/`（256 MB LRU），重启秒开 | 页面刷新或重启后通常需重新解析 |
+| **连续滚动与划词复制** | 连续纵向滚动 + `pdftotext -bbox-layout` 透明文字层，支持直接拖选复制 | 常仅支持单页切换或纯 Canvas 渲染，无法划词 |
+| **零依赖轻量回退** | `.xlsx` 内置零依赖解析器；缺失 `soffice` 时自动切换带状态标记的 XML/文本预览 | WASM 初始化失败即无法预览 |
+
+### 常见问题（FAQ）
+
+- **没有安装 LibreOffice 还能用吗？** 可以。`.pdf` 仅需 Poppler，`.xlsx` 使用内置零依赖 ZIP+XML 解析器；当未安装 `soffice` 时，`.docx`/`.pptx` 会自动回退为轻量 XML/文本预览（Windows 上还会先尝试 MS Office COM 导出）。
+- **文档内容会上传到外部服务器吗？** 不会。所有格式转换、页面渲染、文本提取与磁盘缓存均在 Paseo daemon 宿主机本地完成。
+
 ## 开源协议
 
 [MIT](./LICENSE) © 2026 JerryLiu369

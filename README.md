@@ -92,6 +92,23 @@ npm run typecheck
 npm test
 ```
 
+## Comparison & FAQ
+
+### Native LibreOffice + Poppler vs. Heavy WASM Viewers
+
+| Aspect | Paseo Office Reader (Native) | Heavy Browser/WASM Viewers |
+| :--- | :--- | :--- |
+| **Inline Equations & Layout** | Native `soffice` + `libreoffice-math` preserves OMML formulas, complex tables, and slide layouts | Often drops or misaligns OMML equations and CJK fonts |
+| **Bundle & Memory Footprint** | Lightweight plugin; delegates rendering to host C++ binaries | Bundles 10–40 MB WASM runtimes into the client |
+| **Persistent Disk Cache** | Caches converted PDFs in `~/.paseo/cache/office-reader/` (256 MB LRU) across daemon restarts | Re-parses documents from scratch on reload |
+| **Scroll & Text Selection** | Continuous vertical scroll with `pdftotext -bbox-layout` selectable text overlay | Often paginated-only or canvas-only without native drag-select |
+| **Fallback Behavior** | Zero-dependency native `.xlsx` parser and automatic XML/text fallback with explicit badge | Fails completely if WASM initialization fails |
+
+### FAQ
+
+- **Does it work without LibreOffice?** Yes. `.pdf` files only need Poppler, `.xlsx` spreadsheets use a built-in zero-dependency ZIP+XML parser, and `.docx`/`.pptx` automatically fall back to a lightweight XML/text preview (or MS Office COM on Windows) when `soffice` is not installed.
+- **Is any document data uploaded?** No. All conversion, rendering, and caching happen locally on your Paseo daemon host.
+
 ## License
 
 [MIT](./LICENSE) © 2026 JerryLiu369

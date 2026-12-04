@@ -2,7 +2,9 @@
   "id": "paseo-office-reader",
   "name": "Office Reader",
   "description": "Fast, native PDF, Word, Excel, and PowerPoint reader for Paseo powered by LibreOffice and Poppler with persistent disk caching, background pre-rendering, native Excel parsing, and lightweight fallback.",
-  "media": [],
+  "media": [
+    "https://raw.githubusercontent.com/JerryLiu369/paseo-office-reader/v0.1.1/assets/preview.png"
+  ],
   "requirements": {
     "paseo": ">=0.18.0"
   }

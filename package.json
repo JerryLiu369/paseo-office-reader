@@ -1,6 +1,6 @@
 {
   "name": "paseo-office-reader",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "description": "Fast, native PDF, Word, Excel, and PowerPoint reader for Paseo",
   "files": [
@@ -13,7 +13,8 @@
     "index.server.ts",
     "client/",
     "server/",
-    "shared/"
+    "shared/",
+    "assets/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -32,5 +33,22 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/JerryLiu369/paseo-office-reader.git"
-  }
+  },
+  "author": "JerryLiu369",
+  "homepage": "https://github.com/JerryLiu369/paseo-office-reader#readme",
+  "bugs": {
+    "url": "https://github.com/JerryLiu369/paseo-office-reader/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "office-reader",
+    "pdf-viewer",
+    "docx",
+    "xlsx",
+    "pptx",
+    "libreoffice",
+    "poppler",
+    "document-preview"
+  ]
 }

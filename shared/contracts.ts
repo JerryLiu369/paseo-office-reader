@@ -81,7 +81,7 @@ export type SheetWindow = z.infer<typeof SheetWindowSchema>;
 export type FallbackSection = z.infer<typeof FallbackSectionSchema>;
 
 export const openDocumentRpc = defineRpc({
-  name: "officeReader.openDocument",
+  name: "office-reader.open-document",
   input: z.object({
     path: z.string().min(1),
   }),
@@ -89,7 +89,7 @@ export const openDocumentRpc = defineRpc({
 });
 
 export const renderPageRpc = defineRpc({
-  name: "officeReader.renderPage",
+  name: "office-reader.render-page",
   input: z.object({
     docId: z.string().min(1),
     page: z.number().int().min(1),
@@ -108,7 +108,7 @@ export const renderPageRpc = defineRpc({
 });
 
 export const getSheetRpc = defineRpc({
-  name: "officeReader.getSheet",
+  name: "office-reader.get-sheet",
   input: z.object({
     docId: z.string().min(1),
     sheetIndex: z.number().int().min(0),
@@ -119,7 +119,7 @@ export const getSheetRpc = defineRpc({
 });
 
 export const searchPdfRpc = defineRpc({
-  name: "officeReader.searchPdf",
+  name: "office-reader.search-pdf",
   input: z.object({
     docId: z.string().min(1),
     query: z.string().min(1),
@@ -136,7 +136,7 @@ export const searchPdfRpc = defineRpc({
 });
 
 export const getPageTextRpc = defineRpc({
-  name: "officeReader.getPageText",
+  name: "office-reader.get-page-text",
   input: z.object({
     docId: z.string().min(1),
     page: z.number().int().min(1),
@@ -148,7 +148,7 @@ export const getPageTextRpc = defineRpc({
 });
 
 export const toolStatusRpc = defineRpc({
-  name: "officeReader.toolStatus",
+  name: "office-reader.tool-status",
   input: z.object({}),
   output: z.object({
     soffice: z.object({ available: z.boolean(), version: z.string().nullable() }),

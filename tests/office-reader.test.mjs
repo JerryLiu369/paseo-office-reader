@@ -1,0 +1,337 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import test from "node:test";
+import { deflateRawSync } from "node:zlib";
+
+const require = createRequire(import.meta.url);
+const esbuildPath = require.resolve("esbuild", {
+  paths: [
+    "/usr/local/lib/nodejs/node-v22.23.4-linux-arm64/lib/node_modules/@getpaseo/cli/node_modules",
+    process.cwd(),
+  ],
+});
+const esbuild = require(esbuildPath);
+
+const tmpRoot = mkdtempSync(path.join(tmpdir(), "office-reader-test-"));
+const cacheDir = path.join(tmpRoot, "cache");
+process.env.PASEO_OFFICE_READER_CACHE_DIR = cacheDir;
+
+const bundlePath = path.join(tmpRoot, "server-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("server/handlers.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: bundlePath,
+  external: ["@getpaseo/plugin*"],
+});
+
+const toolsBundlePath = path.join(tmpRoot, "tools-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("server/tools.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: toolsBundlePath,
+});
+
+const pdfBundlePath = path.join(tmpRoot, "pdf-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("server/pdf-renderer.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: pdfBundlePath,
+});
+
+const handlers = await import(bundlePath);
+const tools = await import(toolsBundlePath);
+const pdfRenderer = await import(pdfBundlePath);
+
+// Minimal pure-Node ZIP builder for synthetic .docx / .pptx / .xlsx fixtures
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const [name, content] of entries) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const raw = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+    const comp = deflateRawSync(raw);
+    const crc = crc32(raw);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(comp.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+
+    localParts.push(local, comp);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0x0800, 8);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(comp.length, 20);
+    cd.writeUInt32LE(raw.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+
+    centralParts.push(cd);
+    offset += local.length + comp.length;
+  }
+
+  const cdBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function createSampleDocx(filePath, headingText, bodyText) {
+  const zip = buildZip([
+    [
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+        <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+        <Default Extension="xml" ContentType="application/xml"/>
+        <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      </Types>`,
+    ],
+    [
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+      </Relationships>`,
+    ],
+    [
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>${headingText}</w:t></w:r></w:p>
+          <w:p><w:r><w:t>${bodyText}</w:t></w:r></w:p>
+          <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+          <w:p><w:r><w:t>Second page content for prefetch test.</w:t></w:r></w:p>
+        </w:body>
+      </w:document>`,
+    ],
+  ]);
+  writeFileSync(filePath, zip);
+}
+
+function createSamplePptx(filePath) {
+  const zip = buildZip([
+    [
+      "ppt/slides/slide1.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <p:cSld><p:spTree><p:sp><p:txBody>
+          <a:p><a:r><a:t>Quarter 4 Summary</a:t></a:r></a:p>
+          <a:p><a:r><a:t>Revenue grew 28% YoY</a:t></a:r></a:p>
+        </p:txBody></p:sp></p:spTree></p:cSld>
+      </p:sld>`,
+    ],
+  ]);
+  writeFileSync(filePath, zip);
+}
+
+function createSampleXlsx(filePath) {
+  const zip = buildZip([
+    [
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <sheets>
+          <sheet name="Metrics" sheetId="1" r:id="rId1"/>
+          <sheet name="Notes" sheetId="2" r:id="rId2"/>
+        </sheets>
+      </workbook>`,
+    ],
+    [
+      "xl/_rels/workbook.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+        <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+      </Relationships>`,
+    ],
+    [
+      "xl/sharedStrings.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <si><t>Metric</t></si>
+        <si><t>Value</t></si>
+        <si><t>Latency</t></si>
+      </sst>`,
+    ],
+    [
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <cols><col min="1" max="2" width="18"/></cols>
+        <sheetData>
+          <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+          <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>12.5</v></c></row>
+        </sheetData>
+      </worksheet>`,
+    ],
+    [
+      "xl/worksheets/sheet2.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <sheetData>
+          <row r="1"><c r="A1" t="inlineStr"><is><t>Hello Sheet 2</t></is></c></row>
+        </sheetData>
+      </worksheet>`,
+    ],
+  ]);
+  writeFileSync(filePath, zip);
+}
+
+test.after(() => {
+  rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test("1. Native Excel (.xlsx) ZIP+XML parsing & sheet switching", async () => {
+  const xlsxPath = path.join(tmpRoot, "sample.xlsx");
+  createSampleXlsx(xlsxPath);
+
+  const doc = await handlers.handleOpenDocument({ path: xlsxPath });
+  assert.equal(doc.mode, "excel");
+  assert.equal(doc.sheets.length, 2);
+  assert.equal(doc.sheets[0].name, "Metrics");
+  assert.equal(doc.sheetData.rows[0][0], "Metric");
+  assert.equal(doc.sheetData.rows[1][0], "Latency");
+  assert.equal(doc.sheetData.rows[1][1], "12.5");
+
+  const sheet2 = await handlers.handleGetSheet({
+    docId: doc.docId,
+    sheetIndex: 1,
+    rowOffset: 0,
+    rowLimit: 50,
+  });
+  assert.equal(sheet2.name, "Notes");
+  assert.equal(sheet2.rows[0][0], "Hello Sheet 2");
+});
+
+test("2. LibreOffice docx->pdf conversion, disk cache hit, pdftoppm render & background prefetch hit", async () => {
+  const docxPath = path.join(tmpRoot, "sample.docx");
+  createSampleDocx(docxPath, "Office Reader Test", "Inline test paragraph on page 1.");
+
+  const first = await handlers.handleOpenDocument({ path: docxPath });
+  assert.equal(first.mode, "pdf");
+  assert.equal(first.fallback, false);
+  assert.equal(first.cacheHit, false);
+  assert.equal(first.pageCount, 2);
+
+  // Verify disk cache file exists
+  const cachedFiles = readdirSync(cacheDir).filter((f) => f.endsWith(".pdf"));
+  assert.equal(cachedFiles.length >= 1, true);
+
+  // Second open must hit disk cache
+  const second = await handlers.handleOpenDocument({ path: docxPath });
+  assert.equal(second.mode, "pdf");
+  assert.equal(second.cacheHit, true);
+
+  // Render page 1 with prefetch=true
+  pdfRenderer.clearPdfPageCache();
+  const page1 = await handlers.handleRenderPage({
+    docId: second.docId,
+    page: 1,
+    dpi: 120,
+    prefetch: true,
+  });
+  assert.equal(page1.cacheHit, false);
+  assert.equal(page1.dataUri.startsWith("data:image/jpeg;base64,"), true);
+
+  // Wait briefly for background prefetch of page 2 to finish
+  await new Promise((r) => setTimeout(r, 600));
+  const page2 = await handlers.handleRenderPage({
+    docId: second.docId,
+    page: 2,
+    dpi: 120,
+    prefetch: false,
+  });
+  assert.equal(page2.cacheHit, true);
+
+  // Search PDF text
+  const search = await handlers.handleSearchPdf({ docId: second.docId, query: "prefetch" });
+  assert.equal(search.matches.length >= 1, true);
+  assert.equal(search.matches[0].page, 2);
+});
+
+test("3. Concurrent LibreOffice isolation (no profile lock crash)", async () => {
+  const docxA = path.join(tmpRoot, "concurrentA.docx");
+  const docxB = path.join(tmpRoot, "concurrentB.docx");
+  createSampleDocx(docxA, "Doc A", "Parallel conversion A.");
+  createSampleDocx(docxB, "Doc B", "Parallel conversion B.");
+
+  const [resA, resB] = await Promise.all([
+    handlers.handleOpenDocument({ path: docxA }),
+    handlers.handleOpenDocument({ path: docxB }),
+  ]);
+
+  assert.equal(resA.mode, "pdf");
+  assert.equal(resB.mode, "pdf");
+  assert.equal(resA.pageCount, 2);
+  assert.equal(resB.pageCount, 2);
+});
+
+test("4. Graceful fallback & lightweight preview when soffice is missing/fails", async () => {
+  const docxFb = path.join(tmpRoot, "fallback.docx");
+  const pptxFb = path.join(tmpRoot, "fallback.pptx");
+  createSampleDocx(docxFb, "Fallback Heading", "Fallback body text.");
+  createSamplePptx(pptxFb);
+
+  const prevSoffice = process.env.PASEO_OFFICE_READER_SOFFICE;
+  process.env.PASEO_OFFICE_READER_SOFFICE = "/nonexistent/soffice-missing";
+  tools.resetToolProbeCache();
+
+  try {
+    const docxRes = await handlers.handleOpenDocument({ path: docxFb });
+    assert.equal(docxRes.mode, "fallback");
+    assert.equal(docxRes.fallback, true);
+    assert.match(docxRes.fallbackReason, /LibreOffice|soffice/);
+    assert.equal(docxRes.sections.some((s) => s.type === "heading" && s.text === "Fallback Heading"), true);
+    assert.equal(docxRes.sections.some((s) => s.type === "paragraph" && s.text === "Fallback body text."), true);
+
+    const pptxRes = await handlers.handleOpenDocument({ path: pptxFb });
+    assert.equal(pptxRes.mode, "fallback");
+    assert.equal(pptxRes.fallback, true);
+    assert.equal(pptxRes.sections.some((s) => s.type === "slide" && s.text?.includes("Revenue grew 28% YoY")), true);
+  } finally {
+    if (prevSoffice === undefined) delete process.env.PASEO_OFFICE_READER_SOFFICE;
+    else process.env.PASEO_OFFICE_READER_SOFFICE = prevSoffice;
+    tools.resetToolProbeCache();
+  }
+});

@@ -1,0 +1,162 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const PageDimensionSchema = z.object({
+  page: z.number().int().min(1),
+  widthPt: z.number().positive(),
+  heightPt: z.number().positive(),
+});
+
+export const SheetSummarySchema = z.object({
+  name: z.string(),
+  index: z.number().int().min(0),
+  rowCount: z.number().int().min(0),
+  colCount: z.number().int().min(0),
+});
+
+export const CellMergeSchema = z.object({
+  sRow: z.number().int().min(0),
+  sCol: z.number().int().min(0),
+  eRow: z.number().int().min(0),
+  eCol: z.number().int().min(0),
+});
+
+export const SheetWindowSchema = z.object({
+  name: z.string(),
+  rows: z.array(z.array(z.string())),
+  totalRows: z.number().int().min(0),
+  totalCols: z.number().int().min(0),
+  rowOffset: z.number().int().min(0),
+  colWidths: z.array(z.number()),
+  merges: z.array(CellMergeSchema),
+});
+
+export const FallbackSectionSchema = z.object({
+  type: z.enum(["heading", "paragraph", "slide", "table", "note"]),
+  title: z.string().optional(),
+  text: z.string().optional(),
+  rows: z.array(z.array(z.string())).optional(),
+});
+
+export const OpenDocumentResultSchema = z.discriminatedUnion("mode", [
+  z.object({
+    mode: z.literal("pdf"),
+    docId: z.string(),
+    pageCount: z.number().int().min(1),
+    pages: z.array(PageDimensionSchema),
+    sourceFormat: z.string(),
+    cacheHit: z.boolean(),
+    convertMs: z.number(),
+    fallback: z.literal(false),
+  }),
+  z.object({
+    mode: z.literal("excel"),
+    docId: z.string(),
+    sheets: z.array(SheetSummarySchema),
+    activeSheetIndex: z.number().int().min(0),
+    sheetData: SheetWindowSchema,
+    sourceFormat: z.string(),
+    cacheHit: z.boolean(),
+    parseMs: z.number(),
+    fallback: z.boolean(),
+    fallbackReason: z.string().optional(),
+  }),
+  z.object({
+    mode: z.literal("fallback"),
+    docId: z.string(),
+    sourceFormat: z.string(),
+    fallback: z.literal(true),
+    fallbackReason: z.string(),
+    title: z.string(),
+    sections: z.array(FallbackSectionSchema),
+    truncated: z.boolean(),
+    parseMs: z.number(),
+  }),
+]);
+
+export type OpenDocumentResult = z.infer<typeof OpenDocumentResultSchema>;
+export type PageDimension = z.infer<typeof PageDimensionSchema>;
+export type SheetSummary = z.infer<typeof SheetSummarySchema>;
+export type SheetWindow = z.infer<typeof SheetWindowSchema>;
+export type FallbackSection = z.infer<typeof FallbackSectionSchema>;
+
+export const openDocumentRpc = defineRpc({
+  name: "officeReader.openDocument",
+  input: z.object({
+    path: z.string().min(1),
+  }),
+  output: OpenDocumentResultSchema,
+});
+
+export const renderPageRpc = defineRpc({
+  name: "officeReader.renderPage",
+  input: z.object({
+    docId: z.string().min(1),
+    page: z.number().int().min(1),
+    dpi: z.number().int().min(36).max(300).default(150),
+    prefetch: z.boolean().default(true),
+  }),
+  output: z.object({
+    page: z.number().int().min(1),
+    dpi: z.number().int(),
+    dataUri: z.string(),
+    widthPt: z.number().positive(),
+    heightPt: z.number().positive(),
+    cacheHit: z.boolean(),
+    renderMs: z.number(),
+  }),
+});
+
+export const getSheetRpc = defineRpc({
+  name: "officeReader.getSheet",
+  input: z.object({
+    docId: z.string().min(1),
+    sheetIndex: z.number().int().min(0),
+    rowOffset: z.number().int().min(0).default(0),
+    rowLimit: z.number().int().min(1).max(1000).default(200),
+  }),
+  output: SheetWindowSchema,
+});
+
+export const searchPdfRpc = defineRpc({
+  name: "officeReader.searchPdf",
+  input: z.object({
+    docId: z.string().min(1),
+    query: z.string().min(1),
+  }),
+  output: z.object({
+    matches: z.array(
+      z.object({
+        page: z.number().int().min(1),
+        snippet: z.string(),
+      }),
+    ),
+    totalMatches: z.number().int().min(0),
+  }),
+});
+
+export const getPageTextRpc = defineRpc({
+  name: "officeReader.getPageText",
+  input: z.object({
+    docId: z.string().min(1),
+    page: z.number().int().min(1),
+  }),
+  output: z.object({
+    page: z.number().int().min(1),
+    text: z.string(),
+  }),
+});
+
+export const toolStatusRpc = defineRpc({
+  name: "officeReader.toolStatus",
+  input: z.object({}),
+  output: z.object({
+    soffice: z.object({ available: z.boolean(), version: z.string().nullable() }),
+    pdftoppm: z.object({ available: z.boolean(), version: z.string().nullable() }),
+    pdfinfo: z.object({ available: z.boolean(), version: z.string().nullable() }),
+    pdftotext: z.object({ available: z.boolean(), version: z.string().nullable() }),
+    cacheDir: z.string(),
+    cacheBytes: z.number(),
+    cacheMaxBytes: z.number(),
+  }),
+});

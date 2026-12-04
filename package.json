@@ -1,0 +1,31 @@
+{
+  "name": "paseo-office-reader",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Fast, native PDF, Word, Excel, and PowerPoint reader for Paseo",
+  "files": [
+    "LICENSE",
+    "README.md",
+    "OVERVIEW.md",
+    "paseo-plugin.json",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/office-reader.test.mjs"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.19.1",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.15.3",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

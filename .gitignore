@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.paseo-probe/
+*.log
+.DS_Store

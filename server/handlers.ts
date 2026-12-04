@@ -1,0 +1,269 @@
+import { createHash } from "node:crypto";
+import { stat } from "node:fs/promises";
+import path from "node:path";
+import type { OpenDocumentResult, PageDimension, SheetWindow } from "../shared/contracts";
+import { convertWithLibreOffice, getCacheStats } from "./converter";
+import { parseXlsxWorkbook, sliceSheetWindow, type ParsedWorkbook } from "./excel-parser";
+import { extractFallbackPreview } from "./fallback-extractor";
+import { getPdfPageText, inspectPdf, renderPdfPage, searchPdfText } from "./pdf-renderer";
+import { probeToolchain } from "./tools";
+
+type RegisteredDoc =
+  | {
+      kind: "pdf";
+      docId: string;
+      pdfPath: string;
+      pages: PageDimension[];
+    }
+  | {
+      kind: "excel";
+      docId: string;
+      workbook: ParsedWorkbook;
+    };
+
+const MAX_DOCS = 64;
+const docRegistry = new Map<string, RegisteredDoc>();
+
+function registerDoc(doc: RegisteredDoc): void {
+  if (docRegistry.has(doc.docId)) {
+    docRegistry.delete(doc.docId);
+  } else if (docRegistry.size >= MAX_DOCS) {
+    const oldest = docRegistry.keys().next().value;
+    if (oldest !== undefined) docRegistry.delete(oldest);
+  }
+  docRegistry.set(doc.docId, doc);
+}
+
+function getDoc(docId: string): RegisteredDoc {
+  const doc = docRegistry.get(docId);
+  if (!doc) {
+    throw new Error(`文档会话已过期或不存在 (${docId.slice(0, 8)})，请重新打开文件`);
+  }
+  docRegistry.delete(docId);
+  docRegistry.set(docId, doc);
+  return doc;
+}
+
+export async function handleOpenDocument(input: { path: string }): Promise<OpenDocumentResult> {
+  const startedAt = Date.now();
+  const resolvedPath = path.resolve(input.path);
+  const st = await stat(resolvedPath).catch(() => null);
+  if (!st || !st.isFile()) {
+    throw new Error(`文件不存在或不可读: ${resolvedPath}`);
+  }
+
+  const ext = path.extname(resolvedPath).slice(1).toLowerCase();
+  const docId = createHash("sha256")
+    .update(`${resolvedPath}|${st.size}|${st.mtimeMs}|${ext}`)
+    .digest("hex")
+    .slice(0, 24);
+
+  if (ext === "pdf") {
+    const tools = await probeToolchain();
+    if (!tools.pdfinfo.available || !tools.pdftoppm.available) {
+      return {
+        mode: "fallback",
+        docId,
+        sourceFormat: "pdf",
+        fallback: true,
+        fallbackReason: "Poppler (pdfinfo / pdftoppm) 不可用",
+        title: path.basename(resolvedPath),
+        sections: [{ type: "note", text: "系统缺少 Poppler 工具 (pdfinfo / pdftoppm)，无法渲染 PDF 页面。" }],
+        truncated: false,
+        parseMs: Date.now() - startedAt,
+      };
+    }
+
+    const meta = await inspectPdf(resolvedPath);
+    registerDoc({ kind: "pdf", docId, pdfPath: resolvedPath, pages: meta.pages });
+    return {
+      mode: "pdf",
+      docId,
+      pageCount: meta.pageCount,
+      pages: meta.pages,
+      sourceFormat: "pdf",
+      cacheHit: true,
+      convertMs: Date.now() - startedAt,
+      fallback: false,
+    };
+  }
+
+  if (ext === "xlsx") {
+    try {
+      const workbook = await parseXlsxWorkbook(resolvedPath);
+      registerDoc({ kind: "excel", docId, workbook });
+      return {
+        mode: "excel",
+        docId,
+        sheets: workbook.summaries,
+        activeSheetIndex: 0,
+        sheetData: sliceSheetWindow(workbook, 0, 0, 200),
+        sourceFormat: "xlsx",
+        cacheHit: false,
+        parseMs: Date.now() - startedAt,
+        fallback: false,
+      };
+    } catch (xlsxErr) {
+      const msg = xlsxErr instanceof Error ? xlsxErr.message : String(xlsxErr);
+      const conv = await convertWithLibreOffice(resolvedPath, "pdf");
+      if (conv.ok) {
+        const tools = await probeToolchain();
+        if (tools.pdfinfo.available && tools.pdftoppm.available) {
+          const meta = await inspectPdf(conv.outputPath);
+          registerDoc({ kind: "pdf", docId, pdfPath: conv.outputPath, pages: meta.pages });
+          return {
+            mode: "pdf",
+            docId,
+            pageCount: meta.pageCount,
+            pages: meta.pages,
+            sourceFormat: "xlsx",
+            cacheHit: conv.cacheHit,
+            convertMs: Date.now() - startedAt,
+            fallback: false,
+          };
+        }
+      }
+      return {
+        mode: "fallback",
+        docId,
+        sourceFormat: "xlsx",
+        fallback: true,
+        fallbackReason: `原生表格解析失败 (${msg})`,
+        title: path.basename(resolvedPath),
+        sections: [{ type: "note", text: `无法解析 .xlsx 文件: ${msg}` }],
+        truncated: false,
+        parseMs: Date.now() - startedAt,
+      };
+    }
+  }
+
+  if (ext === "xls") {
+    const conv = await convertWithLibreOffice(resolvedPath, "xlsx");
+    if (conv.ok) {
+      try {
+        const workbook = await parseXlsxWorkbook(conv.outputPath);
+        registerDoc({ kind: "excel", docId, workbook });
+        return {
+          mode: "excel",
+          docId,
+          sheets: workbook.summaries,
+          activeSheetIndex: 0,
+          sheetData: sliceSheetWindow(workbook, 0, 0, 200),
+          sourceFormat: "xls",
+          cacheHit: conv.cacheHit,
+          parseMs: Date.now() - startedAt,
+          fallback: false,
+        };
+      } catch {
+        // Fall through to PDF or lightweight fallback
+      }
+    }
+
+    const reason = conv.ok ? "转换后的工作簿解析失败" : conv.reason;
+    const preview = await extractFallbackPreview(resolvedPath, ext);
+    return {
+      mode: "fallback",
+      docId,
+      sourceFormat: "xls",
+      fallback: true,
+      fallbackReason: reason,
+      title: preview.title,
+      sections: preview.sections,
+      truncated: preview.truncated,
+      parseMs: Date.now() - startedAt,
+    };
+  }
+
+  if (ext === "docx" || ext === "doc" || ext === "pptx" || ext === "ppt") {
+    const conv = await convertWithLibreOffice(resolvedPath, "pdf");
+    if (conv.ok) {
+      const tools = await probeToolchain();
+      if (tools.pdfinfo.available && tools.pdftoppm.available) {
+        const meta = await inspectPdf(conv.outputPath);
+        registerDoc({ kind: "pdf", docId, pdfPath: conv.outputPath, pages: meta.pages });
+        return {
+          mode: "pdf",
+          docId,
+          pageCount: meta.pageCount,
+          pages: meta.pages,
+          sourceFormat: ext,
+          cacheHit: conv.cacheHit,
+          convertMs: Date.now() - startedAt,
+          fallback: false,
+        };
+      }
+    }
+
+    const fallbackReason = conv.ok ? "Poppler (pdfinfo / pdftoppm) 不可用" : conv.reason;
+    const preview = await extractFallbackPreview(resolvedPath, ext);
+    return {
+      mode: "fallback",
+      docId,
+      sourceFormat: ext,
+      fallback: true,
+      fallbackReason,
+      title: preview.title,
+      sections: preview.sections,
+      truncated: preview.truncated,
+      parseMs: Date.now() - startedAt,
+    };
+  }
+
+  throw new Error(`不支持的文件格式: .${ext}`);
+}
+
+export async function handleRenderPage(input: {
+  docId: string;
+  page: number;
+  dpi: number;
+  prefetch: boolean;
+}) {
+  const doc = getDoc(input.docId);
+  if (doc.kind !== "pdf") {
+    throw new Error("当前文档不是 PDF 渲染模式");
+  }
+  return renderPdfPage(doc.docId, doc.pdfPath, doc.pages, input.page, input.dpi, input.prefetch);
+}
+
+export async function handleGetSheet(input: {
+  docId: string;
+  sheetIndex: number;
+  rowOffset: number;
+  rowLimit: number;
+}): Promise<SheetWindow> {
+  const doc = getDoc(input.docId);
+  if (doc.kind !== "excel") {
+    throw new Error("当前文档不是 Excel 表格模式");
+  }
+  return sliceSheetWindow(doc.workbook, input.sheetIndex, input.rowOffset, input.rowLimit);
+}
+
+export async function handleSearchPdf(input: { docId: string; query: string }) {
+  const doc = getDoc(input.docId);
+  if (doc.kind !== "pdf") {
+    throw new Error("当前文档不支持 PDF 全文搜索");
+  }
+  return searchPdfText(doc.pdfPath, input.query);
+}
+
+export async function handleGetPageText(input: { docId: string; page: number }) {
+  const doc = getDoc(input.docId);
+  if (doc.kind !== "pdf") {
+    throw new Error("当前文档不支持 PDF 文本提取");
+  }
+  const text = await getPdfPageText(doc.pdfPath, input.page);
+  return { page: input.page, text };
+}
+
+export async function handleToolStatus() {
+  const [tools, cache] = await Promise.all([probeToolchain(), getCacheStats()]);
+  return {
+    soffice: { available: tools.soffice.available, version: tools.soffice.version },
+    pdftoppm: { available: tools.pdftoppm.available, version: tools.pdftoppm.version },
+    pdfinfo: { available: tools.pdfinfo.available, version: tools.pdfinfo.version },
+    pdftotext: { available: tools.pdftotext.available, version: tools.pdftotext.version },
+    cacheDir: cache.cacheDir,
+    cacheBytes: cache.cacheBytes,
+    cacheMaxBytes: cache.cacheMaxBytes,
+  };
+}

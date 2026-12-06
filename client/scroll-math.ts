@@ -238,3 +238,90 @@ export function createRenderRequestScheduler(maxConcurrent = 3) {
     getStats: () => ({ active, queued: queue.length, maxConcurrent }),
   };
 }
+
+export const MIN_ZOOM = 0.5;
+export const MAX_ZOOM = 3.0;
+export const ZOOM_STEPS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0] as const;
+
+export function clampZoom(zoom: number, minZoom = MIN_ZOOM, maxZoom = MAX_ZOOM): number {
+  if (!Number.isFinite(zoom) || zoom <= 0) return 1.0;
+  const clamped = Math.max(minZoom, Math.min(maxZoom, zoom));
+  return Math.round(clamped * 1000) / 1000;
+}
+
+export function computePinchZoom(
+  initialZoom: number,
+  initialDistance: number,
+  currentDistance: number,
+  minZoom = MIN_ZOOM,
+  maxZoom = MAX_ZOOM,
+): number {
+  const safeInitZoom = clampZoom(initialZoom, minZoom, maxZoom);
+  if (!Number.isFinite(initialDistance) || initialDistance <= 0 || !Number.isFinite(currentDistance) || currentDistance <= 0) {
+    return safeInitZoom;
+  }
+  return clampZoom(safeInitZoom * (currentDistance / initialDistance), minZoom, maxZoom);
+}
+
+export function computeWheelZoom(
+  currentZoom: number,
+  deltaY: number,
+  minZoom = MIN_ZOOM,
+  maxZoom = MAX_ZOOM,
+): number {
+  const safeZoom = clampZoom(currentZoom, minZoom, maxZoom);
+  if (!Number.isFinite(deltaY) || deltaY === 0) return safeZoom;
+  const boundedDelta = Math.max(-80, Math.min(80, deltaY));
+  const factor = Math.exp(-boundedDelta * 0.008);
+  return clampZoom(safeZoom * factor, minZoom, maxZoom);
+}
+
+export interface ZoomAnchorInput {
+  oldRects: ReadonlyArray<PageLayoutRect>;
+  newRects: ReadonlyArray<PageLayoutRect>;
+  oldOffset: number;
+  viewportHeight: number;
+  contentPaddingBottom?: number;
+}
+
+export function computeZoomAnchoredScrollOffset({
+  oldRects,
+  newRects,
+  oldOffset,
+  viewportHeight,
+  contentPaddingBottom = 0,
+}: ZoomAnchorInput): number {
+  if (oldRects.length === 0 || newRects.length === 0) return 0;
+
+  const safeOffset = Number.isFinite(oldOffset) ? Math.max(0, oldOffset) : 0;
+  const safeViewport = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+  const oldCenterY = safeOffset + safeViewport / 2;
+
+  let anchorIdx = 0;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < oldRects.length; i++) {
+    const r = oldRects[i];
+    const rBottom = r.y + r.height;
+    const dist = oldCenterY < r.y ? r.y - oldCenterY : oldCenterY > rBottom ? oldCenterY - rBottom : 0;
+    if (dist < bestDist) {
+      bestDist = dist;
+      anchorIdx = i;
+      if (dist === 0) break;
+    }
+  }
+
+  const oldRect = oldRects[anchorIdx];
+  const rawRatio = (oldCenterY - oldRect.y) / Math.max(1, oldRect.height);
+  const ratio = Math.max(0, Math.min(1, rawRatio));
+
+  const newRect =
+    newRects.find((r) => r.page === oldRect.page) ??
+    newRects[Math.min(anchorIdx, newRects.length - 1)];
+
+  const lastRect = newRects[newRects.length - 1];
+  const totalHeight = Math.max(0, lastRect.y + lastRect.height + Math.max(0, contentPaddingBottom));
+  const maxScroll = Math.max(0, totalHeight - safeViewport);
+
+  const rawNewOffset = newRect.y + ratio * newRect.height - safeViewport / 2;
+  return Math.max(0, Math.min(maxScroll, rawNewOffset));
+}

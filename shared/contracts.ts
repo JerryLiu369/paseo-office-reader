@@ -205,6 +205,7 @@ export const getDocumentPdfRpc = defineRpc({
   name: "office-reader.get-document-pdf",
   input: z.object({
     docId: z.string().min(1),
+    allowLarge: z.boolean().optional(),
   }),
   output: z.object({
     base64: z.string(),

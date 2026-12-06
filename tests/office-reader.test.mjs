@@ -1148,3 +1148,150 @@ test("16. WebP rendering & seamless JPEG fallback + empty search guard", async (
     else process.env.PASEO_OFFICE_READER_CWEBP = prevCwebp;
   }
 });
+
+test("17. computeZoomAnchoredScrollOffset keeps viewport center anchored on zoom in/out and boundaries", () => {
+  const pages1x = Array.from({ length: 10 }, (_, i) => ({ page: i + 1, displayHeight: 1000 }));
+  const pages2x = Array.from({ length: 10 }, (_, i) => ({ page: i + 1, displayHeight: 2000 }));
+  const oldRects = scrollMath.buildPageRects(pages1x, new Map(), 20);
+  const newRects = scrollMath.buildPageRects(pages2x, new Map(), 20);
+  const viewportHeight = 800;
+
+  // Center on page 5 middle: oldRect[4] is page 5
+  const p5Old = oldRects[4];
+  const oldOffset = p5Old.y + p5Old.height * 0.5 - viewportHeight / 2;
+  const zoomedInOffset = scrollMath.computeZoomAnchoredScrollOffset({
+    oldRects,
+    newRects,
+    oldOffset,
+    viewportHeight,
+    contentPaddingBottom: 20,
+  });
+
+  // After 2x zoom, viewport center must still land at ~0.5 of page 5
+  const p5New = newRects[4];
+  const newCenterY = zoomedInOffset + viewportHeight / 2;
+  const newRatio = (newCenterY - p5New.y) / p5New.height;
+  assert.ok(Math.abs(newRatio - 0.5) < 0.01, `Expected ratio ~0.5, got ${newRatio}`);
+
+  // Zoom back out from zoomedInOffset -> restores oldOffset
+  const zoomedOutOffset = scrollMath.computeZoomAnchoredScrollOffset({
+    oldRects: newRects,
+    newRects: oldRects,
+    oldOffset: zoomedInOffset,
+    viewportHeight,
+    contentPaddingBottom: 20,
+  });
+  assert.ok(Math.abs(zoomedOutOffset - oldOffset) < 2, `Expected ~${oldOffset}, got ${zoomedOutOffset}`);
+
+  // Top boundary clamp (>= 0)
+  const topOffset = scrollMath.computeZoomAnchoredScrollOffset({
+    oldRects,
+    newRects,
+    oldOffset: 0,
+    viewportHeight,
+    contentPaddingBottom: 20,
+  });
+  assert.ok(topOffset >= 0);
+
+  // Bottom boundary clamp (<= maxScroll)
+  const oldLast = oldRects[oldRects.length - 1];
+  const oldMax = oldLast.y + oldLast.height + 20 - viewportHeight;
+  const bottomOffset = scrollMath.computeZoomAnchoredScrollOffset({
+    oldRects,
+    newRects,
+    oldOffset: oldMax,
+    viewportHeight,
+    contentPaddingBottom: 20,
+  });
+  const newLast = newRects[newRects.length - 1];
+  const newMax = newLast.y + newLast.height + 20 - viewportHeight;
+  assert.ok(bottomOffset <= newMax + 0.01 && bottomOffset > oldMax);
+});
+
+test("18. Pinch & trackpad wheel zoom math clamps to [0.5, 3.0]", () => {
+  assert.equal(scrollMath.computePinchZoom(1.0, 100, 150), 1.5);
+  assert.equal(scrollMath.computePinchZoom(2.0, 100, 200), 3.0); // clamped at MAX_ZOOM=3.0
+  assert.equal(scrollMath.computePinchZoom(0.75, 100, 40), 0.5); // clamped at MIN_ZOOM=0.5
+  assert.equal(scrollMath.computePinchZoom(1.25, 0, 100), 1.25); // invalid distance guard
+
+  // Negative deltaY (pinch out on trackpad) zooms in; positive deltaY zooms out
+  assert.ok(scrollMath.computeWheelZoom(1.0, -40) > 1.0);
+  assert.ok(scrollMath.computeWheelZoom(1.0, 40) < 1.0);
+  assert.equal(scrollMath.computeWheelZoom(3.0, -80), 3.0);
+  assert.equal(scrollMath.computeWheelZoom(0.5, 80), 0.5);
+});
+
+test("19. Manual vector mode supports Word/PPT/PDF up to 25 MiB across platforms + allowLarge RPC", async () => {
+  const AUTO_MAX = viewMode.VECTOR_PDF_MAX_BYTES;
+  const MANUAL_MAX = viewMode.MANUAL_VECTOR_PDF_MAX_BYTES;
+  assert.equal(AUTO_MAX, 5 * 1024 * 1024);
+  assert.equal(MANUAL_MAX, 25 * 1024 * 1024);
+
+  // 10 MiB PDF: auto -> paged, manual vector -> vector (file-url / blob-rpc)
+  const auto10m = viewMode.resolveViewMode({
+    sourceFormat: "pdf",
+    pdfSizeBytes: 10 * 1024 * 1024,
+    platform: "web",
+    hasFileUrl: true,
+    supportsBlobUrl: true,
+    preferredMode: "auto",
+  });
+  assert.equal(auto10m.mode, "paged");
+  assert.equal(auto10m.canForceVector, true);
+
+  const manual10m = viewMode.resolveViewMode({
+    sourceFormat: "pdf",
+    pdfSizeBytes: 10 * 1024 * 1024,
+    platform: "web",
+    hasFileUrl: true,
+    supportsBlobUrl: true,
+    preferredMode: "vector",
+  });
+  assert.equal(manual10m.mode, "vector");
+  assert.equal(manual10m.vectorSource, "file-url");
+
+  // iPad App viewing Word/PPT with manual vector -> data-uri-rpc
+  for (const fmt of ["docx", "pptx"]) {
+    const iosManual = viewMode.resolveViewMode({
+      sourceFormat: fmt,
+      pdfSizeBytes: 8 * 1024 * 1024,
+      platform: "ios",
+      hasFileUrl: true,
+      supportsBlobUrl: false,
+      preferredMode: "vector",
+    });
+    assert.equal(iosManual.mode, "vector");
+    assert.equal(iosManual.vectorSource, "data-uri-rpc");
+  }
+
+  // Over 25 MiB -> rejected even in manual vector mode
+  const manual26m = viewMode.resolveViewMode({
+    sourceFormat: "pdf",
+    pdfSizeBytes: MANUAL_MAX + 1,
+    platform: "web",
+    hasFileUrl: true,
+    supportsBlobUrl: true,
+    preferredMode: "vector",
+  });
+  assert.equal(manual26m.mode, "paged");
+  assert.equal(manual26m.canForceVector, false);
+
+  // Server handleGetDocumentPdf with allowLarge=true accepts 6 MiB PDF, rejects > 25 MiB
+  const { readFileSync } = await import("node:fs");
+  const realCached = readdirSync(cacheDir).find((f) => f.endsWith(".pdf"));
+  assert.ok(realCached);
+  const realBytes = readFileSync(path.join(cacheDir, realCached));
+  const sixMibPdf = path.join(tmpRoot, "six-mib.pdf");
+  const padded6m = Buffer.concat([realBytes, Buffer.alloc(6 * 1024 * 1024 - realBytes.length, 0x0a)]);
+  writeFileSync(sixMibPdf, padded6m);
+
+  const opened6m = await handlers.handleOpenDocument({ path: sixMibPdf });
+  assert.equal(opened6m.mode, "pdf");
+  await assert.rejects(
+    () => handlers.handleGetDocumentPdf({ docId: opened6m.docId }),
+    /超出矢量直传上限/,
+  );
+  const largeRes = await handlers.handleGetDocumentPdf({ docId: opened6m.docId, allowLarge: true });
+  assert.equal(largeRes.mimeType, "application/pdf");
+  assert.equal(largeRes.sizeBytes, padded6m.length);
+});

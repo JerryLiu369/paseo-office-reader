@@ -1,16 +1,34 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { DocumentFrame, Icon, Loading, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { Component, createElement, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { LayoutChangeEvent, NativeScrollEvent, NativeSyntheticEvent } from "react-native";
+import {
+  Component,
+  createElement,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import type { GestureResponderEvent, LayoutChangeEvent, NativeScrollEvent, NativeSyntheticEvent } from "react-native";
 import { ActivityIndicator, Image, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import type { OpenDocumentResult, PageDimension, PageTextLayer } from "../shared/contracts";
 import { getDocumentPdfRpc, getPageTextLayerRpc, getPageTextRpc, renderPageRpc, searchPdfRpc } from "../shared/contracts";
-import { resolveViewMode, type PreferredViewMode } from "../shared/view-mode";
+import { MANUAL_VECTOR_PDF_MAX_BYTES, resolveViewMode, type PreferredViewMode } from "../shared/view-mode";
 import {
+  MAX_ZOOM,
+  MIN_ZOOM,
+  ZOOM_STEPS,
   buildPageRects,
+  clampZoom,
+  computePinchZoom,
   computeScrollWindow,
   computeTargetDpi,
+  computeWheelZoom,
+  computeZoomAnchoredScrollOffset,
   createRenderRequestScheduler,
   type MeasuredPageLayout,
   type ScheduledTaskHandle,
@@ -28,6 +46,33 @@ interface CachedClientPage {
 interface WebElementLike {
   scrollIntoView?: (opts?: { behavior?: "smooth" | "auto"; block?: "start" | "center" | "end" }) => void;
   dataset?: Record<string, string | undefined>;
+}
+
+interface WebTouchLike {
+  clientX: number;
+  clientY: number;
+}
+
+interface WebGestureEventLike {
+  ctrlKey?: boolean;
+  deltaY?: number;
+  scale?: number;
+  touches?: ArrayLike<WebTouchLike>;
+  preventDefault?: () => void;
+  stopPropagation?: () => void;
+}
+
+interface WebGestureTargetLike {
+  addEventListener?: (
+    type: string,
+    listener: (e: WebGestureEventLike) => void,
+    options?: { passive?: boolean },
+  ) => void;
+  removeEventListener?: (
+    type: string,
+    listener: (e: WebGestureEventLike) => void,
+    options?: { passive?: boolean },
+  ) => void;
 }
 
 interface ScrollViewHandle {
@@ -58,6 +103,8 @@ interface WebGlobalLike {
     revokeObjectURL?: (url: string) => void;
   };
   atob?: (data: string) => string;
+  requestAnimationFrame?: (cb: () => void) => number;
+  cancelAnimationFrame?: (id: number) => void;
   IntersectionObserver?: new (
     cb: (entries: IntersectionEntryLike[]) => void,
     opts?: { root?: unknown; rootMargin?: string; threshold?: number | number[] },
@@ -72,7 +119,6 @@ interface WebGlobalLike {
   ) => void;
 }
 
-const ZOOM_LEVELS = [0.75, 1.0, 1.25, 1.5, 2.0] as const;
 const PREVIEW_DPI = 54;
 const MAX_CLIENT_IMAGE_CACHE = 48;
 const MAX_CLIENT_LATEST_CACHE = 32;
@@ -539,6 +585,7 @@ export function DocumentViewer({
   const { width: windowWidth } = useWindowDimensions();
 
   const [preferredMode, setPreferredMode] = useState<PreferredViewMode>("auto");
+  const [showModeMenu, setShowModeMenu] = useState(false);
   const [vectorFailed, setVectorFailed] = useState(false);
   const [vectorUrl, setVectorUrl] = useState<string | null>(null);
   const [vectorLoading, setVectorLoading] = useState(false);
@@ -546,7 +593,9 @@ export function DocumentViewer({
 
   const [currentPage, setCurrentPage] = useState(1);
   const [pageInput, setPageInput] = useState("1");
-  const [zoomIdx, setZoomIdx] = useState(1);
+  const [zoom, setZoom] = useState(1.0);
+  const zoomRef = useRef(1.0);
+  const [isPinching, setIsPinching] = useState(false);
   const [showThumbs, setShowThumbs] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -567,10 +616,29 @@ export function DocumentViewer({
   const pageMeasurementsRef = useRef<Map<number, MeasuredPageLayout>>(new Map());
   const visiblePagesRef = useRef<Set<number>>(new Set());
   const observerRef = useRef<IntersectionObserverLike | null>(null);
+  const gestureHostRef = useRef<unknown>(null);
   const scrollContainerRef = useRef<unknown>(null);
   const scrollYRef = useRef<number>(0);
   const viewportHeightRef = useRef<number>(0);
   const programmaticScrollUntilRef = useRef<number>(0);
+  const pendingZoomScrollRef = useRef<{
+    offset: number;
+    currentPage: number;
+    visibleRange: { min: number; max: number };
+    prefetchRange: { min: number; max: number };
+  } | null>(null);
+  const gestureActiveRef = useRef(false);
+  const gestureBaseZoomRef = useRef(1.0);
+  const pendingWheelDeltaRef = useRef(0);
+  const wheelRafRef = useRef<number | null>(null);
+  const webPinchDistRef = useRef<number | null>(null);
+  const webPinchBaseZoomRef = useRef(1.0);
+  const webPinchTargetZoomRef = useRef<number | null>(null);
+  const webPinchRafRef = useRef<number | null>(null);
+  const nativePinchDistRef = useRef<number | null>(null);
+  const nativePinchBaseZoomRef = useRef(1.0);
+  const nativePinchPendingZoomRef = useRef<number | null>(null);
+  const nativePinchLastUpdateRef = useRef(0);
   const inputFocusedRef = useRef(false);
   const [isScrollSettled, setIsScrollSettled] = useState(true);
   const [firstPageReadyKey, setFirstPageReadyKey] = useState<string | null>(null);
@@ -597,9 +665,13 @@ export function DocumentViewer({
 
   useEffect(() => {
     setPreferredMode("auto");
+    setShowModeMenu(false);
     setVectorFailed(false);
     setVectorUrl(null);
     setVectorLoading(false);
+    setZoom(1.0);
+    zoomRef.current = 1.0;
+    pendingZoomScrollRef.current = null;
     if (activeBlobUrlRef.current) {
       revokeBlobUrl(activeBlobUrlRef.current);
       activeBlobUrlRef.current = null;
@@ -636,7 +708,13 @@ export function DocumentViewer({
         if (!url) throw new Error("Empty file URL");
         return url;
       }
-      const res = await getDocumentPdf({ docId: doc.docId });
+      const res = await getDocumentPdf({
+        docId: doc.docId,
+        allowLarge: preferredMode === "vector",
+      });
+      if (trackDecision.vectorSource === "data-uri-rpc") {
+        return `data:application/pdf;base64,${res.base64}`;
+      }
       const blobUrl = base64ToPdfBlobUrl(res.base64);
       if (cancelled) {
         revokeBlobUrl(blobUrl);
@@ -664,6 +742,7 @@ export function DocumentViewer({
         setVectorUrl(null);
         setVectorLoading(false);
         setVectorFailed(true);
+        toast.show("当前容器不支持直接渲染原样 PDF，已自动切换为逐页高清流式模式", { variant: "info" });
       });
 
     return () => {
@@ -673,9 +752,7 @@ export function DocumentViewer({
         activeBlobUrlRef.current = null;
       }
     };
-  }, [trackDecision.mode, trackDecision.vectorSource, doc.docId, getFileUrl, getDocumentPdf]);
-
-  const zoom = ZOOM_LEVELS[zoomIdx];
+  }, [trackDecision.mode, trackDecision.vectorSource, preferredMode, doc.docId, getFileUrl, getDocumentPdf, toast]);
   const contentPaddingVertical = compact ? 10 : 20;
   const availableWidth = Math.max(280, windowWidth - (showThumbs && !compact ? 220 : 48));
   const baseWidth = Math.min(availableWidth, 860);
@@ -890,6 +967,310 @@ export function DocumentViewer({
   useEffect(() => {
     pageMeasurementsRef.current.clear();
   }, [doc.docId, baseWidth, zoom]);
+
+  const applyZoomAnchored = useCallback(
+    (rawNextZoom: number) => {
+      const prevZoom = zoomRef.current;
+      const nextZoom = clampZoom(rawNextZoom, MIN_ZOOM, MAX_ZOOM);
+      if (Math.abs(nextZoom - prevZoom) < 0.002) return;
+
+      const oldRectInputs = doc.pages.map((p) => {
+        const w = Math.round(baseWidth * prevZoom);
+        return { page: p.page, displayHeight: Math.round(w * (p.heightPt / p.widthPt)) };
+      });
+      const oldRects = buildPageRects(oldRectInputs, pageMeasurementsRef.current, contentPaddingVertical);
+
+      const newRectInputs = doc.pages.map((p) => {
+        const w = Math.round(baseWidth * nextZoom);
+        return { page: p.page, displayHeight: Math.round(w * (p.heightPt / p.widthPt)) };
+      });
+      const newRects = buildPageRects(newRectInputs, new Map(), contentPaddingVertical);
+
+      const targetOffset = computeZoomAnchoredScrollOffset({
+        oldRects,
+        newRects,
+        oldOffset: scrollYRef.current,
+        viewportHeight: viewportHeightRef.current,
+        contentPaddingBottom: contentPaddingVertical,
+      });
+
+      const nextWin = computeScrollWindow(
+        targetOffset,
+        viewportHeightRef.current,
+        newRects,
+        LAZY_WINDOW_RADIUS,
+      );
+
+      pendingZoomScrollRef.current = {
+        offset: targetOffset,
+        currentPage: nextWin.currentPage,
+        visibleRange: nextWin.visibleRange,
+        prefetchRange: nextWin.prefetchRange,
+      };
+
+      zoomRef.current = nextZoom;
+      scrollYRef.current = targetOffset;
+      programmaticScrollUntilRef.current = Date.now() + 250;
+      pageMeasurementsRef.current.clear();
+
+      setZoom(nextZoom);
+      setCurrentPage(nextWin.currentPage);
+      if (!inputFocusedRef.current) {
+        setPageInput(String(nextWin.currentPage));
+      }
+      setVisibleRange(nextWin.visibleRange);
+      setPrefetchRange(nextWin.prefetchRange);
+    },
+    [doc.pages, baseWidth, contentPaddingVertical],
+  );
+
+  useLayoutEffect(() => {
+    const pending = pendingZoomScrollRef.current;
+    if (!pending) return;
+    (scrollContainerRef.current as ScrollViewHandle | null)?.scrollTo?.({
+      y: pending.offset,
+      animated: false,
+    });
+    const timer = setTimeout(() => {
+      if (pendingZoomScrollRef.current === pending) {
+        pendingZoomScrollRef.current = null;
+      }
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [zoom]);
+
+  const handleContentSizeChange = useCallback(() => {
+    const pending = pendingZoomScrollRef.current;
+    if (!pending) return;
+    (scrollContainerRef.current as ScrollViewHandle | null)?.scrollTo?.({
+      y: pending.offset,
+      animated: false,
+    });
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    const curr = zoomRef.current;
+    let next: number = MIN_ZOOM;
+    for (let i = ZOOM_STEPS.length - 1; i >= 0; i--) {
+      if (ZOOM_STEPS[i] < curr - 0.01) {
+        next = ZOOM_STEPS[i];
+        break;
+      }
+    }
+    applyZoomAnchored(next);
+  }, [applyZoomAnchored]);
+
+  const handleZoomIn = useCallback(() => {
+    const curr = zoomRef.current;
+    let next: number = MAX_ZOOM;
+    for (let i = 0; i < ZOOM_STEPS.length; i++) {
+      if (ZOOM_STEPS[i] > curr + 0.01) {
+        next = ZOOM_STEPS[i];
+        break;
+      }
+    }
+    applyZoomAnchored(next);
+  }, [applyZoomAnchored]);
+
+  useEffect(() => {
+    if (trackDecision.mode !== "paged" || Platform.OS !== "web") return;
+    const el = gestureHostRef.current as WebGestureTargetLike | null;
+    if (!el || typeof el.addEventListener !== "function" || typeof el.removeEventListener !== "function") return;
+    const g = getWebGlobal();
+
+    const scheduleRaf = (cb: () => void): number => {
+      if (typeof g?.requestAnimationFrame === "function") {
+        return g.requestAnimationFrame(cb);
+      }
+      return setTimeout(cb, 16) as unknown as number;
+    };
+
+    const cancelRaf = (id: number | null) => {
+      if (id === null) return;
+      if (typeof g?.cancelAnimationFrame === "function") {
+        g.cancelAnimationFrame(id);
+      } else {
+        clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+      }
+    };
+
+    const onWheel = (e: WebGestureEventLike) => {
+      if (!e.ctrlKey || gestureActiveRef.current) return;
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const dy = typeof e.deltaY === "number" && Number.isFinite(e.deltaY) ? e.deltaY : 0;
+      if (dy === 0) return;
+      pendingWheelDeltaRef.current += dy;
+      if (wheelRafRef.current === null) {
+        wheelRafRef.current = scheduleRaf(() => {
+          wheelRafRef.current = null;
+          const delta = pendingWheelDeltaRef.current;
+          pendingWheelDeltaRef.current = 0;
+          if (delta !== 0) {
+            applyZoomAnchored(computeWheelZoom(zoomRef.current, delta));
+          }
+        });
+      }
+    };
+
+    const onGestureStart = (e: WebGestureEventLike) => {
+      e.preventDefault?.();
+      gestureActiveRef.current = true;
+      gestureBaseZoomRef.current = zoomRef.current;
+    };
+
+    const onGestureChange = (e: WebGestureEventLike) => {
+      e.preventDefault?.();
+      if (typeof e.scale === "number" && Number.isFinite(e.scale) && e.scale > 0) {
+        webPinchTargetZoomRef.current = clampZoom(gestureBaseZoomRef.current * e.scale);
+        if (webPinchRafRef.current === null) {
+          webPinchRafRef.current = scheduleRaf(() => {
+            webPinchRafRef.current = null;
+            if (webPinchTargetZoomRef.current !== null) {
+              applyZoomAnchored(webPinchTargetZoomRef.current);
+            }
+          });
+        }
+      }
+    };
+
+    const onGestureEnd = () => {
+      gestureActiveRef.current = false;
+      webPinchTargetZoomRef.current = null;
+    };
+
+    const onTouchStart = (e: WebGestureEventLike) => {
+      const touches = e.touches;
+      if (touches && touches.length === 2) {
+        e.preventDefault?.();
+        const t0 = touches[0];
+        const t1 = touches[1];
+        webPinchDistRef.current = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+        webPinchBaseZoomRef.current = zoomRef.current;
+      } else {
+        webPinchDistRef.current = null;
+      }
+    };
+
+    const onTouchMove = (e: WebGestureEventLike) => {
+      const touches = e.touches;
+      if (!touches || touches.length !== 2) return;
+      e.preventDefault?.();
+      const t0 = touches[0];
+      const t1 = touches[1];
+      const dist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+      if (webPinchDistRef.current === null || webPinchDistRef.current <= 0) {
+        webPinchDistRef.current = dist;
+        webPinchBaseZoomRef.current = zoomRef.current;
+        return;
+      }
+      const next = computePinchZoom(webPinchBaseZoomRef.current, webPinchDistRef.current, dist);
+      webPinchTargetZoomRef.current = next;
+      if (webPinchRafRef.current === null) {
+        webPinchRafRef.current = scheduleRaf(() => {
+          webPinchRafRef.current = null;
+          if (
+            webPinchTargetZoomRef.current !== null &&
+            Math.abs(webPinchTargetZoomRef.current - zoomRef.current) >= 0.02
+          ) {
+            applyZoomAnchored(webPinchTargetZoomRef.current);
+          }
+        });
+      }
+    };
+
+    const onTouchEnd = (e: WebGestureEventLike) => {
+      if (!e.touches || e.touches.length < 2) {
+        if (webPinchTargetZoomRef.current !== null) {
+          applyZoomAnchored(webPinchTargetZoomRef.current);
+          webPinchTargetZoomRef.current = null;
+        }
+        webPinchDistRef.current = null;
+      }
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: false });
+    el.addEventListener("gesturestart", onGestureStart, { passive: false });
+    el.addEventListener("gesturechange", onGestureChange, { passive: false });
+    el.addEventListener("gestureend", onGestureEnd);
+    el.addEventListener("touchstart", onTouchStart, { passive: false });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd);
+    el.addEventListener("touchcancel", onTouchEnd);
+
+    return () => {
+      cancelRaf(wheelRafRef.current);
+      wheelRafRef.current = null;
+      cancelRaf(webPinchRafRef.current);
+      webPinchRafRef.current = null;
+      pendingWheelDeltaRef.current = 0;
+      webPinchDistRef.current = null;
+      webPinchTargetZoomRef.current = null;
+      gestureActiveRef.current = false;
+      el.removeEventListener?.("wheel", onWheel, { passive: false });
+      el.removeEventListener?.("gesturestart", onGestureStart, { passive: false });
+      el.removeEventListener?.("gesturechange", onGestureChange, { passive: false });
+      el.removeEventListener?.("gestureend", onGestureEnd);
+      el.removeEventListener?.("touchstart", onTouchStart, { passive: false });
+      el.removeEventListener?.("touchmove", onTouchMove, { passive: false });
+      el.removeEventListener?.("touchend", onTouchEnd);
+      el.removeEventListener?.("touchcancel", onTouchEnd);
+    };
+  }, [trackDecision.mode, applyZoomAnchored]);
+
+  const handleNativeTouchStart = useCallback((e: GestureResponderEvent) => {
+    if (Platform.OS === "web") return;
+    const touches = e.nativeEvent.touches;
+    if (touches && touches.length >= 2) {
+      const t0 = touches[0];
+      const t1 = touches[1];
+      nativePinchDistRef.current = Math.hypot(t0.pageX - t1.pageX, t0.pageY - t1.pageY);
+      nativePinchBaseZoomRef.current = zoomRef.current;
+      nativePinchPendingZoomRef.current = null;
+      setIsPinching(true);
+    }
+  }, []);
+
+  const handleNativeTouchMove = useCallback(
+    (e: GestureResponderEvent) => {
+      if (Platform.OS === "web") return;
+      const touches = e.nativeEvent.touches;
+      if (!touches || touches.length < 2) return;
+      const t0 = touches[0];
+      const t1 = touches[1];
+      const dist = Math.hypot(t0.pageX - t1.pageX, t0.pageY - t1.pageY);
+      if (nativePinchDistRef.current === null || nativePinchDistRef.current <= 0) {
+        nativePinchDistRef.current = dist;
+        nativePinchBaseZoomRef.current = zoomRef.current;
+        setIsPinching(true);
+        return;
+      }
+      const next = computePinchZoom(nativePinchBaseZoomRef.current, nativePinchDistRef.current, dist);
+      nativePinchPendingZoomRef.current = next;
+      const now = Date.now();
+      if (Math.abs(next - zoomRef.current) >= 0.04 && now - nativePinchLastUpdateRef.current >= 50) {
+        nativePinchLastUpdateRef.current = now;
+        applyZoomAnchored(next);
+      }
+    },
+    [applyZoomAnchored],
+  );
+
+  const handleNativeTouchEnd = useCallback(
+    (e: GestureResponderEvent) => {
+      if (Platform.OS === "web") return;
+      const touches = e.nativeEvent.touches;
+      if (!touches || touches.length < 2) {
+        if (nativePinchPendingZoomRef.current !== null) {
+          applyZoomAnchored(nativePinchPendingZoomRef.current);
+          nativePinchPendingZoomRef.current = null;
+        }
+        nativePinchDistRef.current = null;
+        setIsPinching(false);
+      }
+    },
+    [applyZoomAnchored],
+  );
 
   useEffect(() => {
     setCurrentPage(1);
@@ -1155,9 +1536,33 @@ export function DocumentViewer({
   );
 
   const isVectorMode = trackDecision.mode === "vector";
+  const modePillLabel = preferredMode === "auto" ? "自动" : preferredMode === "vector" ? "PDF" : "分页";
+  const exceedsManualLimit = doc.pdfSizeBytes > MANUAL_VECTOR_PDF_MAX_BYTES;
+
+  const toolBtnStyle = (active = false, disabled = false) => ({
+    height: 28,
+    minWidth: 28,
+    paddingHorizontal: 7,
+    borderRadius: 7,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    backgroundColor: active ? theme.colors.accent : theme.colors.surface2,
+    opacity: disabled ? 0.38 : 1,
+  });
+
+  const divider = (
+    <View
+      style={{
+        width: 1,
+        height: 16,
+        backgroundColor: theme.colors.border,
+        marginHorizontal: compact ? 1 : 2,
+      }}
+    />
+  );
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    <View style={{ flex: 1, position: "relative", backgroundColor: theme.colors.surface0 }}>
       {/* Toolbar */}
       <View
         style={{
@@ -1165,25 +1570,29 @@ export function DocumentViewer({
           flexWrap: "wrap",
           alignItems: "center",
           justifyContent: "space-between",
-          paddingHorizontal: compact ? 10 : 14,
-          paddingVertical: 8,
-          gap: 8,
+          paddingHorizontal: compact ? 8 : 12,
+          paddingVertical: 7,
+          gap: compact ? 6 : 8,
           backgroundColor: theme.colors.surface1,
           borderBottomWidth: 1,
           borderBottomColor: theme.colors.border,
+          zIndex: 20,
         }}
       >
-        {/* Left: format + filename */}
+        {/* Left: format badge + filename */}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
           <View
             style={{
+              height: 22,
               paddingHorizontal: 7,
-              paddingVertical: 2,
-              borderRadius: 5,
-              backgroundColor: theme.colors.accent,
+              borderRadius: 6,
+              justifyContent: "center",
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
             }}
           >
-            <Text style={{ color: theme.colors.accentForeground, fontSize: 11, fontWeight: "700" }}>
+            <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "700", letterSpacing: 0.4 }}>
               {doc.sourceFormat.toUpperCase()}
             </Text>
           </View>
@@ -1196,22 +1605,16 @@ export function DocumentViewer({
 
         {/* Center: page navigation (paged mode only) */}
         {!isVectorMode && (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <Pressable
               onPress={() => goToPage(currentPage - 1)}
               disabled={currentPage <= 1}
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 4,
-                borderRadius: 6,
-                backgroundColor: theme.colors.surface2,
-                opacity: currentPage <= 1 ? 0.4 : 1,
-              }}
+              style={toolBtnStyle(false, currentPage <= 1)}
             >
-              <Icon name="ChevronLeft" size={16} color={theme.colors.foreground} />
+              <Icon name="ChevronLeft" size={15} color={theme.colors.foreground} />
             </Pressable>
 
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 2 }}>
               <TextInput
                 value={pageInput}
                 onChangeText={setPageInput}
@@ -1228,15 +1631,16 @@ export function DocumentViewer({
                 }}
                 keyboardType="numeric"
                 style={{
-                  width: 44,
-                  height: 26,
+                  width: compact ? 38 : 42,
+                  height: 28,
                   textAlign: "center",
                   fontSize: 12,
+                  fontWeight: "600",
                   color: theme.colors.foreground,
                   backgroundColor: theme.colors.surface0,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
-                  borderRadius: 5,
+                  borderRadius: 7,
                   paddingVertical: 0,
                 }}
               />
@@ -1246,145 +1650,215 @@ export function DocumentViewer({
             <Pressable
               onPress={() => goToPage(currentPage + 1)}
               disabled={currentPage >= doc.pageCount}
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 4,
-                borderRadius: 6,
-                backgroundColor: theme.colors.surface2,
-                opacity: currentPage >= doc.pageCount ? 0.4 : 1,
-              }}
+              style={toolBtnStyle(false, currentPage >= doc.pageCount)}
             >
-              <Icon name="ChevronRight" size={16} color={theme.colors.foreground} />
+              <Icon name="ChevronRight" size={15} color={theme.colors.foreground} />
             </Pressable>
           </View>
         )}
 
-        {/* Right: track toggle + zoom & tools */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {trackDecision.canUseVector && (
-            <View
-              style={{
-                flexDirection: "row",
-                borderRadius: 6,
-                backgroundColor: theme.colors.surface2,
-                padding: 2,
-                gap: 2,
-              }}
-            >
-              <Pressable
-                onPress={() => setPreferredMode("vector")}
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  borderRadius: 4,
-                  backgroundColor: isVectorMode ? theme.colors.accent : "transparent",
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: "600",
-                    color: isVectorMode ? theme.colors.accentForeground : theme.colors.foregroundMuted,
-                  }}
-                >
-                  矢量
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={() => setPreferredMode("paged")}
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  borderRadius: 4,
-                  backgroundColor: !isVectorMode ? theme.colors.accent : "transparent",
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: "600",
-                    color: !isVectorMode ? theme.colors.accentForeground : theme.colors.foregroundMuted,
-                  }}
-                >
-                  分页
-                </Text>
-              </Pressable>
-            </View>
-          )}
-
+        {/* Right: zoom, tools & compact view-mode selector */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 4 : 5 }}>
           {!isVectorMode && (
             <>
               <Pressable
-                onPress={() => setZoomIdx((i) => Math.max(0, i - 1))}
-                disabled={zoomIdx <= 0}
-                style={{
-                  paddingHorizontal: 7,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                  backgroundColor: theme.colors.surface2,
-                  opacity: zoomIdx <= 0 ? 0.4 : 1,
-                }}
+                onPress={handleZoomOut}
+                disabled={zoom <= MIN_ZOOM + 0.005}
+                style={toolBtnStyle(false, zoom <= MIN_ZOOM + 0.005)}
               >
-                <Icon name="ZoomOut" size={15} color={theme.colors.foreground} />
+                <Icon name="ZoomOut" size={14} color={theme.colors.foreground} />
               </Pressable>
-              <Text style={{ color: theme.colors.foreground, fontSize: 12, minWidth: 38, textAlign: "center" }}>
-                {Math.round(zoom * 100)}%
-              </Text>
               <Pressable
-                onPress={() => setZoomIdx((i) => Math.min(ZOOM_LEVELS.length - 1, i + 1))}
-                disabled={zoomIdx >= ZOOM_LEVELS.length - 1}
+                onPress={() => applyZoomAnchored(1.0)}
                 style={{
-                  paddingHorizontal: 7,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                  backgroundColor: theme.colors.surface2,
-                  opacity: zoomIdx >= ZOOM_LEVELS.length - 1 ? 0.4 : 1,
+                  height: 28,
+                  minWidth: compact ? 40 : 44,
+                  paddingHorizontal: 4,
+                  borderRadius: 7,
+                  justifyContent: "center",
+                  alignItems: "center",
                 }}
               >
-                <Icon name="ZoomIn" size={15} color={theme.colors.foreground} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                  {Math.round(zoom * 100)}%
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={handleZoomIn}
+                disabled={zoom >= MAX_ZOOM - 0.005}
+                style={toolBtnStyle(false, zoom >= MAX_ZOOM - 0.005)}
+              >
+                <Icon name="ZoomIn" size={14} color={theme.colors.foreground} />
               </Pressable>
 
-              <Pressable
-                onPress={() => setShowThumbs((v) => !v)}
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                  backgroundColor: showThumbs ? theme.colors.accent : theme.colors.surface2,
-                }}
-              >
-                <Icon name="PanelLeft" size={15} color={showThumbs ? theme.colors.accentForeground : theme.colors.foreground} />
+              {divider}
+
+              <Pressable onPress={() => setShowThumbs((v) => !v)} style={toolBtnStyle(showThumbs)}>
+                <Icon
+                  name="PanelLeft"
+                  size={14}
+                  color={showThumbs ? theme.colors.accentForeground : theme.colors.foreground}
+                />
               </Pressable>
             </>
           )}
 
-          <Pressable
-            onPress={handleToggleSearch}
-            style={{
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-              borderRadius: 6,
-              backgroundColor: showSearch ? theme.colors.accent : theme.colors.surface2,
-            }}
-          >
-            <Icon name="Search" size={15} color={showSearch ? theme.colors.accentForeground : theme.colors.foreground} />
+          <Pressable onPress={handleToggleSearch} style={toolBtnStyle(showSearch && !isVectorMode)}>
+            <Icon
+              name="Search"
+              size={14}
+              color={showSearch && !isVectorMode ? theme.colors.accentForeground : theme.colors.foreground}
+            />
           </Pressable>
 
           {!isVectorMode && (
-            <Pressable
-              onPress={() => void handleCopyText()}
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 4,
-                borderRadius: 6,
-                backgroundColor: theme.colors.surface2,
-              }}
-            >
-              <Icon name="Copy" size={15} color={theme.colors.foreground} />
+            <Pressable onPress={() => void handleCopyText()} style={toolBtnStyle()}>
+              <Icon name="Copy" size={14} color={theme.colors.foreground} />
             </Pressable>
           )}
+
+          {divider}
+
+          <Pressable
+            onPress={() => setShowModeMenu((v) => !v)}
+            style={{
+              height: 28,
+              paddingHorizontal: 8,
+              borderRadius: 7,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              backgroundColor: showModeMenu ? theme.colors.accent : theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: showModeMenu ? theme.colors.accent : theme.colors.border,
+            }}
+          >
+            <Icon
+              name="Layers"
+              size={13}
+              color={showModeMenu ? theme.colors.accentForeground : theme.colors.foregroundMuted}
+            />
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: "600",
+                color: showModeMenu ? theme.colors.accentForeground : theme.colors.foreground,
+              }}
+            >
+              {modePillLabel}
+            </Text>
+            <Icon
+              name="ChevronDown"
+              size={12}
+              color={showModeMenu ? theme.colors.accentForeground : theme.colors.foregroundMuted}
+            />
+          </Pressable>
         </View>
       </View>
+
+      {/* Lightweight Mode Popover Menu */}
+      {showModeMenu && (
+        <>
+          <Pressable
+            onPress={() => setShowModeMenu(false)}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              zIndex: 25,
+            }}
+          />
+          <View
+            style={{
+              position: "absolute",
+              top: 46,
+              right: compact ? 8 : 12,
+              width: 236,
+              padding: 6,
+              borderRadius: 10,
+              backgroundColor: theme.colors.surface1,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              gap: 3,
+              zIndex: 30,
+              shadowColor: "#000000",
+              shadowOpacity: 0.16,
+              shadowRadius: 12,
+              shadowOffset: { width: 0, height: 4 },
+              elevation: 8,
+            }}
+          >
+            {(
+              [
+                {
+                  key: "auto" as const,
+                  title: "自适应（推荐）",
+                  desc: "小文件原样矢量，大文档逐页秒出",
+                  disabled: false,
+                },
+                {
+                  key: "vector" as const,
+                  title: "原样矢量 PDF",
+                  desc: exceedsManualLimit
+                    ? "文件超过 25 MB，仅支持逐页流式"
+                    : "保留原始排版与矢量缩放（≤25 MB）",
+                  disabled: exceedsManualLimit,
+                },
+                {
+                  key: "paged" as const,
+                  title: "逐页流式",
+                  desc: "按页按需高清渲染，支持全文搜索",
+                  disabled: false,
+                },
+              ] as const
+            ).map((opt) => {
+              const active = preferredMode === opt.key;
+              return (
+                <Pressable
+                  key={opt.key}
+                  disabled={opt.disabled}
+                  onPress={() => {
+                    if (opt.key === "vector") {
+                      setVectorFailed(false);
+                    }
+                    setPreferredMode(opt.key);
+                    setShowModeMenu(false);
+                  }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingHorizontal: 9,
+                    paddingVertical: 7,
+                    borderRadius: 7,
+                    backgroundColor: active ? theme.colors.surface2 : "transparent",
+                    opacity: opt.disabled ? 0.45 : 1,
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flex: 1, gap: 1 }}>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: active ? "700" : "600",
+                        color: active ? theme.colors.accent : theme.colors.foreground,
+                      }}
+                    >
+                      {opt.title}
+                    </Text>
+                    <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }} numberOfLines={2}>
+                      {opt.desc}
+                    </Text>
+                  </View>
+                  {active && <Icon name="Check" size={14} color={theme.colors.accent} />}
+                </Pressable>
+              );
+            })}
+          </View>
+        </>
+      )}
 
       {/* Search Bar */}
       {showSearch && !isVectorMode && (
@@ -1414,7 +1888,7 @@ export function DocumentViewer({
                 flex: 1,
                 height: 32,
                 paddingHorizontal: 10,
-                borderRadius: 6,
+                borderRadius: 7,
                 backgroundColor: theme.colors.surface0,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
@@ -1425,9 +1899,10 @@ export function DocumentViewer({
             <Pressable
               onPress={() => void handleSearch()}
               style={{
+                height: 32,
                 paddingHorizontal: 12,
-                paddingVertical: 6,
-                borderRadius: 6,
+                borderRadius: 7,
+                justifyContent: "center",
                 backgroundColor: theme.colors.accent,
               }}
             >
@@ -1472,13 +1947,18 @@ export function DocumentViewer({
           {vectorLoading || !vectorUrl ? (
             <Loading />
           ) : (
-            <DocumentFrameErrorBoundary onError={() => setVectorFailed(true)}>
+            <DocumentFrameErrorBoundary
+              onError={() => {
+                setVectorFailed(true);
+                toast.show("当前容器不支持直接渲染原样 PDF，已自动切换为逐页高清流式模式", { variant: "info" });
+              }}
+            >
               <DocumentFrame url={vectorUrl} testID="office-reader-vector-frame" />
             </DocumentFrameErrorBoundary>
           )}
         </View>
       ) : (
-        <View style={{ flex: 1, flexDirection: "row" }}>
+        <View ref={gestureHostRef as never} style={{ flex: 1, flexDirection: "row" }}>
           {showThumbs && (
             <View
               style={{
@@ -1542,12 +2022,18 @@ export function DocumentViewer({
           <ScrollView
             ref={scrollContainerRef as never}
             style={{ flex: 1 }}
+            scrollEnabled={!isPinching}
             scrollEventThrottle={16}
             onLayout={handleScrollViewLayout}
+            onContentSizeChange={handleContentSizeChange}
             onScrollBeginDrag={handleScrollBeginDrag}
             onScroll={handleScroll}
             onScrollEndDrag={handleScroll}
             onMomentumScrollEnd={handleScroll}
+            onTouchStart={handleNativeTouchStart}
+            onTouchMove={handleNativeTouchMove}
+            onTouchEnd={handleNativeTouchEnd}
+            onTouchCancel={handleNativeTouchEnd}
             contentContainerStyle={{
               paddingVertical: contentPaddingVertical,
               paddingHorizontal: compact ? 8 : 16,

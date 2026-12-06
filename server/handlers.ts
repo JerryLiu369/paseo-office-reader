@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { OpenDocumentResult, PageDimension, SheetWindow } from "../shared/contracts";
-import { VECTOR_PDF_MAX_BYTES } from "../shared/view-mode";
+import { MANUAL_VECTOR_PDF_MAX_BYTES, VECTOR_PDF_MAX_BYTES } from "../shared/view-mode";
 import { convertWithLibreOffice, getCacheStats } from "./converter";
 import { parseXlsxWorkbook, sliceSheetWindow, type ParsedWorkbook } from "./excel-parser";
 import { extractFallbackPreview } from "./fallback-extractor";
@@ -320,7 +320,7 @@ export async function handleToolStatus() {
   };
 }
 
-export async function handleGetDocumentPdf(input: { docId: string }): Promise<{
+export async function handleGetDocumentPdf(input: { docId: string; allowLarge?: boolean }): Promise<{
   base64: string;
   sizeBytes: number;
   mimeType: "application/pdf";
@@ -333,15 +333,16 @@ export async function handleGetDocumentPdf(input: { docId: string }): Promise<{
   if (!st || !st.isFile()) {
     throw new Error("PDF 文件不存在或不可读");
   }
-  if (st.size > VECTOR_PDF_MAX_BYTES) {
+  const maxBytes = input.allowLarge ? MANUAL_VECTOR_PDF_MAX_BYTES : VECTOR_PDF_MAX_BYTES;
+  if (st.size > maxBytes) {
     throw new Error(
-      `PDF 文件体积超出矢量直传上限 (${st.size} > ${VECTOR_PDF_MAX_BYTES} bytes)`,
+      `PDF 文件体积超出矢量直传上限 (${st.size} > ${maxBytes} bytes)`,
     );
   }
   const buf = await readFile(doc.pdfPath);
-  if (buf.length > VECTOR_PDF_MAX_BYTES) {
+  if (buf.length > maxBytes) {
     throw new Error(
-      `PDF 文件体积超出矢量直传上限 (${buf.length} > ${VECTOR_PDF_MAX_BYTES} bytes)`,
+      `PDF 文件体积超出矢量直传上限 (${buf.length} > ${maxBytes} bytes)`,
     );
   }
   return {

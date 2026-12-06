@@ -37,6 +37,14 @@ export const CellMergeSchema = z.object({
   eCol: z.number().int().min(0),
 });
 
+export const CellStyleSchema = z.object({
+  b: z.boolean().optional(),
+  i: z.boolean().optional(),
+  fg: z.string().optional(),
+  bg: z.string().optional(),
+  align: z.enum(["left", "center", "right"]).optional(),
+});
+
 export const SheetWindowSchema = z.object({
   name: z.string(),
   rows: z.array(z.array(z.string())),
@@ -45,6 +53,9 @@ export const SheetWindowSchema = z.object({
   rowOffset: z.number().int().min(0),
   colWidths: z.array(z.number()),
   merges: z.array(CellMergeSchema),
+  styles: z.array(CellStyleSchema).optional(),
+  styleRows: z.array(z.array(z.number().int().min(0).nullable())).optional(),
+  rawRows: z.array(z.array(z.string().nullable())).optional(),
 });
 
 export const FallbackSectionSchema = z.object({
@@ -96,6 +107,8 @@ export type PageDimension = z.infer<typeof PageDimensionSchema>;
 export type TextWord = z.infer<typeof TextWordSchema>;
 export type TextLine = z.infer<typeof TextLineSchema>;
 export type SheetSummary = z.infer<typeof SheetSummarySchema>;
+export type CellMerge = z.infer<typeof CellMergeSchema>;
+export type CellStyle = z.infer<typeof CellStyleSchema>;
 export type SheetWindow = z.infer<typeof SheetWindowSchema>;
 export type FallbackSection = z.infer<typeof FallbackSectionSchema>;
 

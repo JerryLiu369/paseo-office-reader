@@ -1,9 +1,9 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import type { OpenDocumentResult, SheetWindow } from "../shared/contracts";
+import type { CellMerge, CellStyle, OpenDocumentResult, SheetWindow } from "../shared/contracts";
 import { getSheetRpc } from "../shared/contracts";
 
 type ExcelDoc = Extract<OpenDocumentResult, { mode: "excel" }>;
@@ -20,6 +20,78 @@ function colIndexToLetter(index: number): string {
     n = Math.floor((n - 1) / 26);
   }
   return out;
+}
+
+function parseColorToRgb(color: string | undefined): [number, number, number] | null {
+  if (!color) return null;
+  const trimmed = color.trim();
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3) {
+      return [
+        Number.parseInt(hex[0] + hex[0], 16),
+        Number.parseInt(hex[1] + hex[1], 16),
+        Number.parseInt(hex[2] + hex[2], 16),
+      ];
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const offset = hex.length === 8 ? 2 : 0;
+      const r = Number.parseInt(hex.slice(offset, offset + 2), 16);
+      const g = Number.parseInt(hex.slice(offset + 2, offset + 4), 16);
+      const b = Number.parseInt(hex.slice(offset + 4, offset + 6), 16);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
+    }
+  }
+  const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(trimmed);
+  if (rgbMatch) {
+    return [Number(rgbMatch[1]), Number(rgbMatch[2]), Number(rgbMatch[3])];
+  }
+  return null;
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const lin = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+function contrastRatio(l1: number, l2: number): number {
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function resolveReadableForeground(
+  bgColor: string,
+  desiredFg: string | undefined,
+  themeFg: string,
+): string {
+  const bgRgb = parseColorToRgb(bgColor);
+  if (!bgRgb) return desiredFg ?? themeFg;
+  const bgLum = relativeLuminance(bgRgb);
+
+  const candidate = desiredFg ?? themeFg;
+  const candRgb = parseColorToRgb(candidate);
+  if (candRgb && contrastRatio(bgLum, relativeLuminance(candRgb)) >= 4.5) {
+    return candidate;
+  }
+
+  const themeRgb = parseColorToRgb(themeFg);
+  if (themeRgb && contrastRatio(bgLum, relativeLuminance(themeRgb)) >= 4.5) {
+    return themeFg;
+  }
+
+  return bgLum > 0.179 ? "#111827" : "#F9FAFB";
+}
+
+function isNumericDisplay(val: string): boolean {
+  const t = val.trim();
+  if (!t) return false;
+  return /^(?:[-+]?[$¥€£]?\s*\d[\d,]*(?:\.\d+)?%?|\d{4}-\d{2}(?:-\d{2})?(?:\s+\d{2}:\d{2}(?::\d{2})?)?|\d{2}:\d{2}(?::\d{2})?)$/.test(
+    t,
+  );
 }
 
 export function ExcelViewer({
@@ -67,6 +139,27 @@ export function ExcelViewer({
 
   const totalCols = Math.max(1, windowData.totalCols);
   const colWidths = Array.from({ length: totalCols }, (_, c) => windowData.colWidths[c] ?? 112);
+
+  const mergeLookup = useMemo(() => {
+    const map = new Map<string, CellMerge>();
+    for (const mg of windowData.merges) {
+      for (let r = mg.sRow; r <= mg.eRow; r++) {
+        if (r < rowOffset || r >= rowOffset + windowData.rows.length) continue;
+        for (let c = mg.sCol; c <= mg.eCol; c++) {
+          map.set(`${r}:${c}`, mg);
+        }
+      }
+    }
+    return map;
+  }, [windowData.merges, rowOffset, windowData.rows.length]);
+
+  const getCellStyle = (absRow: number, col: number): CellStyle | undefined => {
+    const localRow = absRow - rowOffset;
+    if (localRow < 0 || !windowData.styleRows || !windowData.styles) return undefined;
+    const sIdx = windowData.styleRows[localRow]?.[col];
+    if (sIdx === null || sIdx === undefined) return undefined;
+    return windowData.styles[sIdx];
+  };
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -233,18 +326,94 @@ export function ExcelViewer({
               windowData.rows.map((row, rIdx) => {
                 const absRow = rowOffset + rIdx;
                 const isFirstHeader = absRow === 0;
+                const defaultRowBg = isFirstHeader
+                  ? theme.colors.surface2
+                  : rIdx % 2 === 0
+                    ? theme.colors.surface0
+                    : theme.colors.surface1;
+
+                const cells: React.ReactNode[] = [];
+                for (let c = 0; c < colWidths.length; c++) {
+                  const merge = mergeLookup.get(`${absRow}:${c}`);
+                  if (merge && c > merge.sCol) {
+                    continue;
+                  }
+
+                  const colSpan = merge ? Math.min(colWidths.length - c, merge.eCol - merge.sCol + 1) : 1;
+                  let cellWidth = 0;
+                  for (let k = 0; k < colSpan; k++) {
+                    cellWidth += colWidths[c + k] ?? 112;
+                  }
+
+                  const isVerticalContinuation = Boolean(merge && absRow > merge.sRow);
+                  const masterStyle = merge ? getCellStyle(merge.sRow, merge.sCol) : undefined;
+                  const cellStyle = isVerticalContinuation ? masterStyle : getCellStyle(absRow, c);
+                  const cellBg = cellStyle?.bg ?? defaultRowBg;
+                  const hideBottomBorder = Boolean(merge && absRow < merge.eRow);
+
+                  if (isVerticalContinuation) {
+                    cells.push(
+                      <View
+                        key={c}
+                        style={{
+                          width: cellWidth,
+                          paddingHorizontal: 8,
+                          paddingVertical: 6,
+                          backgroundColor: cellBg,
+                          borderRightWidth: 1,
+                          borderRightColor: theme.colors.border,
+                          borderBottomWidth: 1,
+                          borderBottomColor: hideBottomBorder ? cellBg : theme.colors.border,
+                        }}
+                      />,
+                    );
+                    continue;
+                  }
+
+                  const val = row[c] ?? "";
+                  const align = cellStyle?.align ?? (isNumericDisplay(val) ? "right" : "left");
+                  const isBold = cellStyle?.b ?? isFirstHeader;
+                  const isItalic = cellStyle?.i ?? false;
+                  const textColor = resolveReadableForeground(cellBg, cellStyle?.fg, theme.colors.foreground);
+
+                  cells.push(
+                    <View
+                      key={c}
+                      style={{
+                        width: cellWidth,
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        backgroundColor: cellBg,
+                        borderRightWidth: 1,
+                        borderRightColor: theme.colors.border,
+                        borderBottomWidth: 1,
+                        borderBottomColor: hideBottomBorder ? cellBg : theme.colors.border,
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text
+                        selectable
+                        style={{
+                          width: "100%",
+                          color: textColor,
+                          fontSize: 12,
+                          fontWeight: isBold ? "700" : "400",
+                          fontStyle: isItalic ? "italic" : "normal",
+                          textAlign: align,
+                        }}
+                      >
+                        {val}
+                      </Text>
+                    </View>
+                  );
+                }
+
                 return (
                   <View
                     key={absRow}
                     style={{
                       flexDirection: "row",
-                      backgroundColor: isFirstHeader
-                        ? theme.colors.surface1
-                        : rIdx % 2 === 1
-                          ? theme.colors.surface0
-                          : theme.colors.surface1,
-                      borderBottomWidth: 1,
-                      borderBottomColor: theme.colors.border,
+                      backgroundColor: defaultRowBg,
                     }}
                   >
                     <View
@@ -252,36 +421,17 @@ export function ExcelViewer({
                         width: 48,
                         paddingVertical: 6,
                         alignItems: "center",
+                        justifyContent: "center",
                         backgroundColor: theme.colors.surface2,
                         borderRightWidth: 1,
                         borderRightColor: theme.colors.border,
+                        borderBottomWidth: 1,
+                        borderBottomColor: theme.colors.border,
                       }}
                     >
                       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{absRow + 1}</Text>
                     </View>
-                    {colWidths.map((w, c) => (
-                      <View
-                        key={c}
-                        style={{
-                          width: w,
-                          paddingHorizontal: 8,
-                          paddingVertical: 6,
-                          borderRightWidth: 1,
-                          borderRightColor: theme.colors.border,
-                        }}
-                      >
-                        <Text
-                          selectable
-                          style={{
-                            color: theme.colors.foreground,
-                            fontSize: 12,
-                            fontWeight: isFirstHeader ? "600" : "400",
-                          }}
-                        >
-                          {row[c] ?? ""}
-                        </Text>
-                      </View>
-                    ))}
+                    {cells}
                   </View>
                 );
               })

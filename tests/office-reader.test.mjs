@@ -1554,3 +1554,162 @@ test("25. buildMsOfficeComScript disables macros (AutomationSecurity = 3) before
     assert.ok(secIdx < openIdx, `${kind}: AutomationSecurity must be set before Open()`);
   }
 });
+
+test("26. Excel xl/styles.xml parsing: fonts, solid fills, numFmts, alignment, mergeCells and deduplicated style palette", async () => {
+  const styledPath = path.join(tmpRoot, "styled.xlsx");
+  const zip = buildZip([
+    [
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <sheets>
+          <sheet name="Report" sheetId="1" r:id="rId1"/>
+        </sheets>
+      </workbook>`,
+    ],
+    [
+      "xl/_rels/workbook.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+      </Relationships>`,
+    ],
+    [
+      "xl/sharedStrings.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <si><t>Quarterly Summary</t></si>
+        <si><t>Growth</t></si>
+        <si><t>Revenue</t></si>
+        <si><t>Date</t></si>
+      </sst>`,
+    ],
+    [
+      "xl/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <numFmts count="2">
+          <numFmt numFmtId="164" formatCode="0.0%"/>
+          <numFmt numFmtId="165" formatCode="#,##0.#"/>
+        </numFmts>
+        <fonts count="4">
+          <font><sz val="11"/><color theme="1"/></font>
+          <font><b/><color rgb="FF1F4E79"/></font>
+          <font><i/><b val="0"/><color rgb="FFC00000"/></font>
+          <font><b/></font>
+        </fonts>
+        <fills count="3">
+          <fill><patternFill patternType="none"/></fill>
+          <fill><patternFill patternType="gray125"/></fill>
+          <fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/></patternFill></fill>
+        </fills>
+        <cellXfs count="6">
+          <xf numFmtId="0" fontId="0" fillId="0"/>
+          <xf numFmtId="0" fontId="1" fillId="2" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center"/></xf>
+          <xf numFmtId="164" fontId="2" fillId="0" applyFont="1" applyAlignment="1"><alignment horizontal="right"/></xf>
+          <xf numFmtId="165" fontId="3" fillId="0" applyFont="1"/>
+          <xf numFmtId="14" fontId="0" fillId="0"/>
+          <xf numFmtId="0" fontId="1" fillId="2" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center"/></xf>
+        </cellXfs>
+      </styleSheet>`,
+    ],
+    [
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <mergeCells count="1">
+          <mergeCell ref="A1:C1"/>
+        </mergeCells>
+        <sheetData>
+          <row r="1"><c r="A1" t="s" s="1"><v>0</v></c></row>
+          <row r="2">
+            <c r="A2" t="s" s="5"><v>1</v></c>
+            <c r="B2" t="s" s="1"><v>2</v></c>
+            <c r="C2" t="s" s="1"><v>3</v></c>
+          </row>
+          <row r="3">
+            <c r="A3" s="2"><v>0.156</v></c>
+            <c r="B3" s="3"><v>1234567.8</v></c>
+            <c r="C3" s="4"><v>45678</v></c>
+          </row>
+        </sheetData>
+      </worksheet>`,
+    ],
+  ]);
+  writeFileSync(styledPath, zip);
+
+  const doc = await handlers.handleOpenDocument({ path: styledPath });
+  assert.equal(doc.mode, "excel");
+  const sd = doc.sheetData;
+
+  assert.deepEqual(sd.merges, [{ sRow: 0, sCol: 0, eRow: 0, eCol: 2 }]);
+  assert.equal(sd.rows[0][0], "Quarterly Summary");
+  assert.equal(sd.rows[2][0], "15.6%");
+  assert.equal(sd.rows[2][1], "1,234,567.8");
+  assert.equal(sd.rows[2][2], "2025-01-21");
+
+  assert.ok(sd.rawRows);
+  assert.equal(sd.rawRows[2][0], "0.156");
+  assert.equal(sd.rawRows[2][1], "1234567.8");
+  assert.equal(sd.rawRows[2][2], "45678");
+  assert.equal(sd.rawRows[0][0], null);
+
+  assert.ok(sd.styles);
+  assert.ok(sd.styleRows);
+  assert.equal(sd.styleRows[0][0], sd.styleRows[1][0]);
+  assert.equal(sd.styleRows[1][0], sd.styleRows[1][1]);
+  assert.equal(sd.styles.length, 3);
+
+  const headerStyle = sd.styles[sd.styleRows[0][0]];
+  assert.deepEqual(headerStyle, { b: true, fg: "#1F4E79", bg: "#FFF2CC", align: "center" });
+
+  const pctStyle = sd.styles[sd.styleRows[2][0]];
+  assert.deepEqual(pctStyle, { i: true, fg: "#C00000", align: "right" });
+
+  const numStyle = sd.styles[sd.styleRows[2][1]];
+  assert.deepEqual(numStyle, { b: true });
+
+  assert.equal(sd.styleRows[2][2], null);
+});
+
+test("27. Excel parser degrades gracefully when xl/styles.xml is missing or malformed", async () => {
+  const corruptPath = path.join(tmpRoot, "corrupt-styles.xlsx");
+  const zip = buildZip([
+    [
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
+      </workbook>`,
+    ],
+    [
+      "xl/_rels/workbook.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+      </Relationships>`,
+    ],
+    [
+      "xl/styles.xml",
+      `<styleSheet><broken-unclosed-xml<<<`,
+    ],
+    [
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <sheetData>
+          <row r="1"><c r="A1" t="inlineStr" s="99"><is><t>Fallback</t></is></c><c r="B1" s="3"><v>42.5</v></c></row>
+        </sheetData>
+      </worksheet>`,
+    ],
+  ]);
+  writeFileSync(corruptPath, zip);
+
+  const doc = await handlers.handleOpenDocument({ path: corruptPath });
+  assert.equal(doc.mode, "excel");
+  assert.equal(doc.fallback, false);
+  assert.equal(doc.sheetData.rows[0][0], "Fallback");
+  assert.equal(doc.sheetData.rows[0][1], "42.5");
+  assert.equal(doc.sheetData.styles, undefined);
+  assert.equal(doc.sheetData.styleRows, undefined);
+});

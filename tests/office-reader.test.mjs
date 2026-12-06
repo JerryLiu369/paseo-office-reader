@@ -76,6 +76,26 @@ const scrollMath = await import(scrollMathBundlePath);
 const pdfRenderer = await import(pdfBundlePath);
 const msCom = await import(msComBundlePath);
 
+const renderLimitsBundlePath = path.join(tmpRoot, "render-limits-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("shared/render-limits.ts")],
+  bundle: true,
+  platform: "neutral",
+  format: "esm",
+  outfile: renderLimitsBundlePath,
+});
+const renderLimits = await import(renderLimitsBundlePath);
+
+const converterBundlePath = path.join(tmpRoot, "converter-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("server/converter.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: converterBundlePath,
+});
+const converter = await import(converterBundlePath);
+
 const zipBundlePath = path.join(tmpRoot, "zip-bundle.mjs");
 await esbuild.build({
   entryPoints: [path.resolve("server/zip.ts")],
@@ -1353,4 +1373,169 @@ test("19. Manual vector mode supports Word/PPT/PDF up to 25 MiB across platforms
   const largeRes = await handlers.handleGetDocumentPdf({ docId: opened6m.docId, allowLarge: true });
   assert.equal(largeRes.mimeType, "application/pdf");
   assert.equal(largeRes.sizeBytes, padded6m.length);
+});
+
+
+test("20. Dual pixel caps computeSafeRenderDpi protects large-format maps & skinny pages without hurting A4", () => {
+  // Normal A4 (595.28 x 841.89 pt) at 144 DPI desktop -> unaffected (144 DPI)
+  const a4Dpi = renderLimits.computeSafeRenderDpi({
+    widthPt: 595.28,
+    heightPt: 841.89,
+    requestedDpi: 144,
+    ...renderLimits.DESKTOP_STAGE2_LIMITS,
+  });
+  assert.equal(a4Dpi, 144);
+
+  // 825x550mm board-game map (2338.58 x 1559.06 pt) -> capped to 29 DPI preview, 63 mobile, 73 desktop
+  const mapPreviewDpi = renderLimits.computeSafeRenderDpi({
+    widthPt: 2338.58,
+    heightPt: 1559.06,
+    requestedDpi: 54,
+    ...renderLimits.PREVIEW_LIMITS,
+  });
+  assert.equal(mapPreviewDpi, 29);
+
+  const mapMobileDpi = renderLimits.computeSafeRenderDpi({
+    widthPt: 2338.58,
+    heightPt: 1559.06,
+    requestedDpi: 180,
+    ...renderLimits.MOBILE_STAGE2_LIMITS,
+  });
+  assert.equal(mapMobileDpi, 63);
+
+  const mapDesktopDpi = renderLimits.computeSafeRenderDpi({
+    widthPt: 2338.58,
+    heightPt: 1559.06,
+    requestedDpi: 220,
+    ...renderLimits.DESKTOP_STAGE2_LIMITS,
+  });
+  assert.equal(mapDesktopDpi, 73);
+
+  // Ultra-tall skinny banner (200 x 4000 pt) -> single-side capped at maxDimPx
+  const skinnyDpi = renderLimits.computeSafeRenderDpi({
+    widthPt: 200,
+    heightPt: 4000,
+    requestedDpi: 150,
+    ...renderLimits.DESKTOP_STAGE2_LIMITS,
+  });
+  assert.ok(skinnyDpi <= Math.floor(2400 / (4000 / 72)));
+  assert.ok(Math.round((4000 / 72) * skinnyDpi) <= 2400);
+
+  // scroll-math integration with pageDim
+  assert.equal(scrollMath.computeTargetDpi(860, 1.0, false, { widthPt: 2338.58, heightPt: 1559.06 }), 73);
+  assert.equal(scrollMath.computePreviewDpi({ widthPt: 2338.58, heightPt: 1559.06 }), 29);
+});
+
+test("21. handleRenderPageRegion crops & renders synthetic large-format PDF within region pixel caps", async () => {
+  const bigPdfPath = path.join(tmpRoot, "synthetic-825x550.pdf");
+  const pdfContent = `%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 2338.58 1559.06] >> endobj
+xref
+0 4
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+trailer << /Size 4 /Root 1 0 R >>
+startxref
+198
+%%EOF
+`;
+  writeFileSync(bigPdfPath, pdfContent, "utf8");
+
+  const opened = await handlers.handleOpenDocument({ path: bigPdfPath });
+  assert.equal(opened.mode, "pdf");
+
+  // Full page render on server is capped to <= 73 DPI
+  const fullPage = await handlers.handleRenderPage({
+    docId: opened.docId,
+    page: 1,
+    dpi: 220,
+    prefetch: false,
+  });
+  assert.ok(fullPage.dpi <= 73);
+
+  // Region render on center 1/9th at targetWidthPx=1400
+  const region = await handlers.handleRenderPageRegion({
+    docId: opened.docId,
+    page: 1,
+    xNorm: 0.33,
+    yNorm: 0.33,
+    wNorm: 0.34,
+    hNorm: 0.34,
+    targetWidthPx: 1400,
+  });
+  assert.ok(region.dataUrl.startsWith("data:image/webp;base64,") || region.dataUrl.startsWith("data:image/jpeg;base64,"));
+  assert.ok(region.width <= 1600 && region.height <= 1600);
+  assert.ok(region.width * region.height <= 2_000_000);
+  assert.ok(region.dpi > fullPage.dpi);
+  assert.ok(region.xNorm >= 0 && region.yNorm >= 0 && region.wNorm > 0 && region.hNorm > 0);
+});
+
+test("22. parsePdfInfoOutput swaps /Rotate 90/270 dimensions and lazy-inspects >40 page PDFs", () => {
+  const rotSample = [
+    "Pages:           3",
+    "Encrypted:       no",
+    "Page    1 size:  600 x 800 pts",
+    "Page    1 rot:   90",
+    "Page    2 size:  600 x 800 pts",
+    "Page    2 rot:   270",
+    "Page    3 size:  600 x 800 pts",
+    "Page    3 rot:   180",
+  ].join("\n");
+
+  const metaRot = pdfRenderer.parsePdfInfoOutput(rotSample);
+  assert.equal(metaRot.pageCount, 3);
+  assert.deepEqual(metaRot.pages[0], { page: 1, widthPt: 800, heightPt: 600 });
+  assert.deepEqual(metaRot.pages[1], { page: 2, widthPt: 800, heightPt: 600 });
+  assert.deepEqual(metaRot.pages[2], { page: 3, widthPt: 600, heightPt: 800 });
+
+  // >40 pages: only first 30 pages use per-page sizes, pages 31..500 fall back to page 1 dims
+  const lines = ["Pages:           500", "Page size:       595.28 x 841.89 pts"];
+  for (let i = 1; i <= 40; i++) {
+    lines.push(`Page    ${i} size:  ${i === 1 ? "700 x 900" : "500 x 700"} pts`);
+    lines.push(`Page    ${i} rot:   0`);
+  }
+  const meta500 = pdfRenderer.parsePdfInfoOutput(lines.join("\n"));
+  assert.equal(meta500.pageCount, 500);
+  assert.equal(meta500.pages.length, 500);
+  assert.deepEqual(meta500.pages[0], { page: 1, widthPt: 700, heightPt: 900 });
+  assert.deepEqual(meta500.pages[29], { page: 30, widthPt: 500, heightPt: 700 });
+  assert.deepEqual(meta500.pages[30], { page: 31, widthPt: 700, heightPt: 900 });
+  assert.deepEqual(meta500.pages[499], { page: 500, widthPt: 700, heightPt: 900 });
+});
+
+test("23. Encrypted PDF errors are detected and formatted as friendly Chinese message", () => {
+  assert.equal(pdfRenderer.isPdfPasswordError("Command Line Error: Incorrect password"), true);
+  assert.equal(pdfRenderer.isPdfPasswordError("normal render error"), false);
+
+  const formatted = pdfRenderer.formatPdfError(new Error("pdfinfo failed: Incorrect password"));
+  assert.match(formatted.message, /已加密受密码保护/);
+
+  assert.throws(
+    () => pdfRenderer.parsePdfInfoOutput("Encrypted:       yes\n"),
+    /已加密受密码保护/,
+  );
+});
+
+test("24. LibreOffice isolated UserInstallation args & computeVisiblePageRegion math", () => {
+  const args = converter.buildLibreOfficeConvertArgs("/tmp/lo-prof-123", "pdf", "/tmp/out", "/tmp/a.docx");
+  assert.ok(args.some((a) => a.startsWith("-env:UserInstallation=file://") && a.includes("lo-prof-123")));
+
+  const reg = scrollMath.computeVisiblePageRegion({
+    scrollX: 400,
+    scrollY: 300,
+    viewportWidth: 800,
+    viewportHeight: 600,
+    pageLeftX: 16,
+    pageTopY: 20,
+    displayWidth: 2000,
+    displayHeight: 1500,
+    overscan: 0.1,
+  });
+  assert.ok(reg !== null);
+  assert.ok(reg.xNorm >= 0 && reg.yNorm >= 0 && reg.xNorm + reg.wNorm <= 1 && reg.yNorm + reg.hNorm <= 1);
+  assert.ok(reg.wNorm > 0.4 && reg.wNorm < 0.6);
 });

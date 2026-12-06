@@ -1,9 +1,8 @@
 import type { PluginFilePanelProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Loading } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { openDocumentRpc } from "../shared/contracts";
 import { DocumentViewer } from "./DocumentViewer";
 import { ExcelViewer } from "./ExcelViewer";
@@ -29,7 +28,28 @@ export function OfficeReaderPanel({ file, theme, layout }: PluginFilePanelProps)
   });
 
   if (query.isPending) {
-    return <Loading />;
+    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+    const isConvertingOffice = ext === "doc" || ext === "docx" || ext === "ppt" || ext === "pptx" || ext === "xls";
+    return (
+      <View
+        style={{
+          flex: 1,
+          justifyContent: "center",
+          alignItems: "center",
+          padding: 24,
+          gap: 10,
+          backgroundColor: theme.colors.surface0,
+        }}
+      >
+        <ActivityIndicator size="small" color={theme.colors.accent} />
+        <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+          {isConvertingOffice ? "正在转换文档版式…" : "正在加载文档…"}
+        </Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, textAlign: "center" }}>
+          {isConvertingOffice ? "复杂排版或首次打开可能需要几秒" : "正在解析页面尺寸与结构"}
+        </Text>
+      </View>
+    );
   }
 
   if (query.isError) {

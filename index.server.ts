@@ -5,6 +5,7 @@ import {
   getPageTextRpc,
   getSheetRpc,
   openDocumentRpc,
+  renderPageRegionRpc,
   renderPageRpc,
   searchPdfRpc,
   toolStatusRpc,
@@ -16,6 +17,7 @@ import {
   handleGetSheet,
   handleOpenDocument,
   handleRenderPage,
+  handleRenderPageRegion,
   handleSearchPdf,
   handleToolStatus,
 } from "./server/handlers";
@@ -24,6 +26,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(openDocumentRpc, handleOpenDocument);
   server.handle(getDocumentPdfRpc, handleGetDocumentPdf);
   server.handle(renderPageRpc, handleRenderPage);
+  server.handle(renderPageRegionRpc, handleRenderPageRegion);
   server.handle(getSheetRpc, handleGetSheet);
   server.handle(searchPdfRpc, handleSearchPdf);
   server.handle(getPageTextRpc, handleGetPageText);

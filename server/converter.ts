@@ -86,6 +86,26 @@ function buildCacheKey(filePath: string, size: number, mtimeMs: number, target: 
   return createHash("sha256").update(`${filePath}|${size}|${mtimeMs}|${target}|v1`).digest("hex");
 }
 
+export function buildLibreOfficeConvertArgs(
+  loProfileDir: string,
+  target: ConvertTarget,
+  outDir: string,
+  inputPath: string,
+): string[] {
+  return [
+    "--headless",
+    "--nologo",
+    "--nodefault",
+    "--nofirststartwizard",
+    `-env:UserInstallation=${pathToFileURL(loProfileDir).href}`,
+    "--convert-to",
+    target,
+    "--outdir",
+    outDir,
+    inputPath,
+  ];
+}
+
 const inFlightConversions = new Map<string, Promise<ConvertResult>>();
 
 export async function convertWithLibreOffice(
@@ -172,18 +192,7 @@ export async function convertWithLibreOffice(
 
     try {
       await mkdir(loProfileDir, { recursive: true });
-      const args = [
-        "--headless",
-        "--nologo",
-        "--nodefault",
-        "--nofirststartwizard",
-        `-env:UserInstallation=${pathToFileURL(loProfileDir).href}`,
-        "--convert-to",
-        target,
-        "--outdir",
-        outDir,
-        inputPath,
-      ];
+      const args = buildLibreOfficeConvertArgs(loProfileDir, target, outDir, inputPath);
 
       await execFileAsync(getSofficeCommand(), args, {
         timeout: timeoutMs,

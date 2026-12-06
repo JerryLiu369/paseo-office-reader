@@ -112,7 +112,7 @@ export const renderPageRpc = defineRpc({
   input: z.object({
     docId: z.string().min(1),
     page: z.number().int().min(1),
-    dpi: z.number().int().min(36).max(300).default(150),
+    dpi: z.number().int().min(12).max(300).default(150),
     prefetch: z.boolean().default(true),
   }),
   output: z.object({
@@ -211,5 +211,28 @@ export const getDocumentPdfRpc = defineRpc({
     base64: z.string(),
     sizeBytes: z.number().int().nonnegative(),
     mimeType: z.literal("application/pdf"),
+  }),
+});
+
+export const renderPageRegionRpc = defineRpc({
+  name: "office-reader.render-page-region",
+  input: z.object({
+    docId: z.string().min(1),
+    page: z.number().int().min(1),
+    xNorm: z.number().min(0).max(1),
+    yNorm: z.number().min(0).max(1),
+    wNorm: z.number().gt(0).max(1),
+    hNorm: z.number().gt(0).max(1),
+    targetWidthPx: z.number().int().min(64).max(4096),
+  }),
+  output: z.object({
+    dataUrl: z.string(),
+    width: z.number().int().positive(),
+    height: z.number().int().positive(),
+    xNorm: z.number(),
+    yNorm: z.number(),
+    wNorm: z.number(),
+    hNorm: z.number(),
+    dpi: z.number().int().positive(),
   }),
 });

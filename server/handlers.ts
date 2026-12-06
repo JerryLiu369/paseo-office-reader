@@ -6,7 +6,7 @@ import { MANUAL_VECTOR_PDF_MAX_BYTES, VECTOR_PDF_MAX_BYTES } from "../shared/vie
 import { convertWithLibreOffice, getCacheStats } from "./converter";
 import { parseXlsxWorkbook, sliceSheetWindow, type ParsedWorkbook } from "./excel-parser";
 import { extractFallbackPreview } from "./fallback-extractor";
-import { getPdfPageText, getPdfPageTextLayer, inspectPdf, renderPdfPage, scheduleInitialWarmup, searchPdfText } from "./pdf-renderer";
+import { getPdfPageText, getPdfPageTextLayer, inspectPdf, renderPdfPage, renderPdfPageRegion, scheduleInitialWarmup, searchPdfText } from "./pdf-renderer";
 import { probeToolchain } from "./tools";
 import { ArchiveLimitError } from "./zip";
 
@@ -267,6 +267,23 @@ export async function handleRenderPage(input: {
     throw new Error("当前文档不是 PDF 渲染模式");
   }
   return renderPdfPage(doc.docId, doc.pdfPath, doc.pages, input.page, input.dpi, input.prefetch);
+}
+
+
+export async function handleRenderPageRegion(input: {
+  docId: string;
+  page: number;
+  xNorm: number;
+  yNorm: number;
+  wNorm: number;
+  hNorm: number;
+  targetWidthPx: number;
+}) {
+  const doc = getDoc(input.docId);
+  if (doc.kind !== "pdf") {
+    throw new Error("当前文档不是 PDF 渲染模式");
+  }
+  return renderPdfPageRegion(doc.docId, doc.pdfPath, doc.pages, input);
 }
 
 export async function handleGetSheet(input: {

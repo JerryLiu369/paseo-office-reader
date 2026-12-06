@@ -16,7 +16,7 @@ import {
 import type { GestureResponderEvent, LayoutChangeEvent, NativeScrollEvent, NativeSyntheticEvent } from "react-native";
 import { ActivityIndicator, Image, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import type { OpenDocumentResult, PageDimension, PageTextLayer } from "../shared/contracts";
-import { getDocumentPdfRpc, getPageTextLayerRpc, getPageTextRpc, renderPageRpc, searchPdfRpc } from "../shared/contracts";
+import { getDocumentPdfRpc, getPageTextLayerRpc, getPageTextRpc, renderPageRegionRpc, renderPageRpc, searchPdfRpc } from "../shared/contracts";
 import { MANUAL_VECTOR_PDF_MAX_BYTES, resolveViewMode, type PreferredViewMode } from "../shared/view-mode";
 import {
   MAX_ZOOM,
@@ -25,8 +25,11 @@ import {
   buildPageRects,
   clampZoom,
   computePinchZoom,
+  computePreviewDpi,
   computeScrollWindow,
   computeTargetDpi,
+  computeUncappedTargetDpi,
+  computeVisiblePageRegion,
   computeWheelZoom,
   computeZoomAnchoredScrollOffset,
   createRenderRequestScheduler,
@@ -119,14 +122,24 @@ interface WebGlobalLike {
   ) => void;
 }
 
-const PREVIEW_DPI = 54;
+const BASE_PREVIEW_DPI = 54;
 const MAX_CLIENT_IMAGE_CACHE = 48;
 const MAX_CLIENT_LATEST_CACHE = 32;
 const MAX_CLIENT_TEXT_CACHE = 32;
 const LAZY_WINDOW_RADIUS = 2;
 const MAX_CLIENT_CONCURRENT_RENDERS = 4;
 const SCROLL_SETTLE_DELAY_MS = 120;
+const REGION_SETTLE_DELAY_MS = 220;
 const TEXT_LAYER_SETTLE_DELAY_MS = 450;
+
+interface RegionOverlayData {
+  dataUrl: string;
+  xNorm: number;
+  yNorm: number;
+  wNorm: number;
+  hNorm: number;
+  dpi: number;
+}
 
 function lruPut<V>(cache: Map<string, V>, key: string, val: V, maxEntries: number): void {
   if (cache.has(key)) {
@@ -286,20 +299,35 @@ const PageSlot = memo(function PageSlot({
   pageCount,
   dim,
   dpi,
+  previewDpi,
+  isDpiCapped,
+  zoom,
   displayWidth,
   displayHeight,
+  pageLeftX,
+  estimatedTopY,
   isNearViewport,
   isVisible,
   isCurrentPage,
   isScrollSettled,
+  isRegionSettled,
+  isScannedDoc,
   theme,
   imageCacheRef,
   latestImageCacheRef,
   textCacheRef,
+  scrollXRef,
+  scrollYRef,
+  viewportWidthRef,
+  viewportHeightRef,
+  pageMeasurementsRef,
   requestPageImage,
+  requestPageRegion,
   cancelQueuedPageImage,
   onSettledCurrentPage,
   getPageTextLayer,
+  onTextLayerEmptyResult,
+  onToggleSmartZoom,
   registerNode,
   onPageLayout,
 }: {
@@ -307,32 +335,57 @@ const PageSlot = memo(function PageSlot({
   pageCount: number;
   dim: PageDimension;
   dpi: number;
+  previewDpi: number;
+  isDpiCapped: boolean;
+  zoom: number;
   displayWidth: number;
   displayHeight: number;
+  pageLeftX: number;
+  estimatedTopY: number;
   isNearViewport: boolean;
   isVisible: boolean;
   isCurrentPage: boolean;
   isScrollSettled: boolean;
+  isRegionSettled: boolean;
+  isScannedDoc: boolean;
   theme: Theme;
   imageCacheRef: React.MutableRefObject<Map<string, CachedClientPage>>;
   latestImageCacheRef: React.MutableRefObject<Map<string, CachedClientPage>>;
   textCacheRef: React.MutableRefObject<Map<string, PageTextLayer>>;
+  scrollXRef: React.MutableRefObject<number>;
+  scrollYRef: React.MutableRefObject<number>;
+  viewportWidthRef: React.MutableRefObject<number>;
+  viewportHeightRef: React.MutableRefObject<number>;
+  pageMeasurementsRef: React.MutableRefObject<Map<number, MeasuredPageLayout>>;
   requestPageImage: (
     imageKey: string,
     input: { docId: string; page: number; dpi: number; prefetch: boolean },
     priority: number,
     isTargetDpi: boolean,
   ) => Promise<CachedClientPage>;
+  requestPageRegion: (input: {
+    docId: string;
+    page: number;
+    xNorm: number;
+    yNorm: number;
+    wNorm: number;
+    hNorm: number;
+    targetWidthPx: number;
+  }) => Promise<RegionOverlayData>;
   cancelQueuedPageImage: (imageKey: string) => void;
   onSettledCurrentPage: (page: number, dpi: number) => void;
   getPageTextLayer: (input: { docId: string; page: number }) => Promise<PageTextLayer>;
+  onTextLayerEmptyResult: (isEmpty: boolean) => void;
+  onToggleSmartZoom: () => void;
   registerNode: (page: number, node: unknown) => void;
   onPageLayout: (page: number, y: number, height: number) => void;
 }) {
   const imageKey = `${docId}|${dim.page}|${dpi}`;
-  const previewKey = `${docId}|${dim.page}|${PREVIEW_DPI}`;
+  const previewKey = `${docId}|${dim.page}|${previewDpi}`;
   const pageLatestKey = `${docId}|${dim.page}`;
   const textKey = `${docId}|${dim.page}`;
+  const [regionOverlay, setRegionOverlay] = useState<RegionOverlayData | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
 
   const pickBestCached = useCallback(
     () =>
@@ -358,9 +411,13 @@ const PageSlot = memo(function PageSlot({
   }, [textKey, textCacheRef]);
 
   useEffect(() => {
+    setRegionOverlay(null);
+  }, [docId, dim.page]);
+
+  useEffect(() => {
     if (!isNearViewport) {
       cancelQueuedPageImage(imageKey);
-      if (dpi > PREVIEW_DPI) {
+      if (dpi > previewDpi) {
         cancelQueuedPageImage(previewKey);
       }
       return;
@@ -385,10 +442,10 @@ const PageSlot = memo(function PageSlot({
     }
     setError(null);
 
-    if (dpi > PREVIEW_DPI && !fallbackCached) {
+    if (dpi > previewDpi && !fallbackCached) {
       void requestPageImage(
         previewKey,
-        { docId, page: dim.page, dpi: PREVIEW_DPI, prefetch: false },
+        { docId, page: dim.page, dpi: previewDpi, prefetch: false },
         0,
         false,
       )
@@ -432,6 +489,7 @@ const PageSlot = memo(function PageSlot({
     docId,
     dim.page,
     dpi,
+    previewDpi,
     imageKey,
     previewKey,
     pageLatestKey,
@@ -449,7 +507,78 @@ const PageSlot = memo(function PageSlot({
   }, [isCurrentPage, isScrollSettled, imageKey, dim.page, dpi, imageCacheRef, onSettledCurrentPage]);
 
   useEffect(() => {
-    if (Platform.OS !== "web") return;
+    if (zoom < 1.05 && !isDpiCapped) {
+      setRegionOverlay(null);
+      return;
+    }
+    if (!isVisible || !isRegionSettled) return;
+    if (zoom < 1.6 && !isDpiCapped) return;
+
+    const measured = pageMeasurementsRef.current.get(dim.page);
+    const pageTopY = measured ? measured.y : estimatedTopY;
+    const pageH = measured && measured.height > 0 ? measured.height : displayHeight;
+    const region = computeVisiblePageRegion({
+      scrollX: scrollXRef.current,
+      scrollY: scrollYRef.current,
+      viewportWidth: viewportWidthRef.current,
+      viewportHeight: viewportHeightRef.current,
+      pageLeftX,
+      pageTopY,
+      displayWidth,
+      displayHeight: pageH,
+      overscan: 0.1,
+    });
+    if (!region) return;
+    if (zoom < 1.6 && region.wNorm >= 0.98 && region.hNorm >= 0.98 && zoom <= 1.05) {
+      return;
+    }
+
+    const dpr =
+      typeof globalThis !== "undefined" && typeof (globalThis as { devicePixelRatio?: number }).devicePixelRatio === "number"
+        ? Math.min(3, Math.max(1, (globalThis as unknown as { devicePixelRatio: number }).devicePixelRatio))
+        : 2;
+    const targetWidthPx = Math.min(4096, Math.max(256, Math.round(region.wNorm * displayWidth * dpr)));
+
+    let cancelled = false;
+    void requestPageRegion({
+      docId,
+      page: dim.page,
+      xNorm: region.xNorm,
+      yNorm: region.yNorm,
+      wNorm: region.wNorm,
+      hNorm: region.hNorm,
+      targetWidthPx,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setRegionOverlay(res);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isVisible,
+    isRegionSettled,
+    zoom,
+    isDpiCapped,
+    docId,
+    dim.page,
+    pageLeftX,
+    estimatedTopY,
+    displayWidth,
+    displayHeight,
+    scrollXRef,
+    scrollYRef,
+    viewportWidthRef,
+    viewportHeightRef,
+    pageMeasurementsRef,
+    requestPageRegion,
+  ]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || isScannedDoc) return;
     const cached = textCacheRef.current.get(textKey);
     if (cached) {
       setTextLayer(cached);
@@ -462,6 +591,7 @@ const PageSlot = memo(function PageSlot({
       void getPageTextLayer({ docId, page: dim.page })
         .then((res) => {
           if (cancelled) return;
+          onTextLayerEmptyResult(res.lines.length === 0);
           lruPut(textCacheRef.current, textKey, res, MAX_CLIENT_TEXT_CACHE);
           setTextLayer(res);
         })
@@ -472,7 +602,17 @@ const PageSlot = memo(function PageSlot({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isVisible, isScrollSettled, docId, dim.page, textKey, textCacheRef, getPageTextLayer]);
+  }, [
+    isVisible,
+    isScrollSettled,
+    isScannedDoc,
+    docId,
+    dim.page,
+    textKey,
+    textCacheRef,
+    getPageTextLayer,
+    onTextLayerEmptyResult,
+  ]);
 
   const setRef = useCallback(
     (node: unknown) => {
@@ -501,6 +641,25 @@ const PageSlot = memo(function PageSlot({
       }}
     >
       <View
+        {...(Platform.OS === "web" ? { onDoubleClick: onToggleSmartZoom } : {})}
+        onTouchEnd={(e) => {
+          if (Platform.OS === "web") return;
+          if (e.nativeEvent.touches && e.nativeEvent.touches.length > 0) return;
+          const touch = e.nativeEvent.changedTouches?.[0];
+          if (!touch) return;
+          const now = Date.now();
+          const prev = lastTapRef.current;
+          if (
+            prev &&
+            now - prev.time < 280 &&
+            Math.hypot(touch.pageX - prev.x, touch.pageY - prev.y) < 28
+          ) {
+            lastTapRef.current = null;
+            onToggleSmartZoom();
+          } else {
+            lastTapRef.current = { time: now, x: touch.pageX, y: touch.pageY };
+          }
+        }}
         style={{
           width: displayWidth,
           height: displayHeight,
@@ -531,6 +690,24 @@ const PageSlot = memo(function PageSlot({
                   pointerEvents: "none",
                 },
               })}
+              {regionOverlay &&
+                createElement("img", {
+                  src: regionOverlay.dataUrl,
+                  alt: `Page ${dim.page} detail`,
+                  draggable: false,
+                  style: {
+                    position: "absolute",
+                    left: `${regionOverlay.xNorm * 100}%`,
+                    top: `${regionOverlay.yNorm * 100}%`,
+                    width: `${regionOverlay.wNorm * 100}%`,
+                    height: `${regionOverlay.hNorm * 100}%`,
+                    display: "block",
+                    objectFit: "fill",
+                    userSelect: "none",
+                    WebkitUserSelect: "none",
+                    pointerEvents: "none",
+                  },
+                })}
               {textLayer && (
                 <SelectableTextOverlay
                   textLayer={textLayer}
@@ -540,11 +717,26 @@ const PageSlot = memo(function PageSlot({
               )}
             </>
           ) : (
-            <Image
-              source={{ uri: resolvedPageData.dataUri }}
-              style={{ width: displayWidth, height: displayHeight }}
-              resizeMode="contain"
-            />
+            <>
+              <Image
+                source={{ uri: resolvedPageData.dataUri }}
+                style={{ width: displayWidth, height: displayHeight }}
+                resizeMode="contain"
+              />
+              {regionOverlay && (
+                <Image
+                  source={{ uri: regionOverlay.dataUrl }}
+                  style={{
+                    position: "absolute",
+                    left: `${regionOverlay.xNorm * 100}%`,
+                    top: `${regionOverlay.yNorm * 100}%`,
+                    width: `${regionOverlay.wNorm * 100}%`,
+                    height: `${regionOverlay.hNorm * 100}%`,
+                  }}
+                  resizeMode="stretch"
+                />
+              )}
+            </>
           )
         ) : isNearViewport && loading ? (
           <View style={{ gap: 8, alignItems: "center" }}>
@@ -577,6 +769,7 @@ export function DocumentViewer({
   compact: boolean;
 }) {
   const renderPage = useRpc(renderPageRpc);
+  const renderPageRegion = useRpc(renderPageRegionRpc);
   const getDocumentPdf = useRpc(getDocumentPdfRpc);
   const searchPdf = useRpc(searchPdfRpc);
   const getPageText = useRpc(getPageTextRpc);
@@ -618,11 +811,15 @@ export function DocumentViewer({
   const observerRef = useRef<IntersectionObserverLike | null>(null);
   const gestureHostRef = useRef<unknown>(null);
   const scrollContainerRef = useRef<unknown>(null);
+  const hScrollContainerRef = useRef<unknown>(null);
+  const scrollXRef = useRef<number>(0);
   const scrollYRef = useRef<number>(0);
+  const viewportWidthRef = useRef<number>(0);
   const viewportHeightRef = useRef<number>(0);
   const programmaticScrollUntilRef = useRef<number>(0);
   const pendingZoomScrollRef = useRef<{
     offset: number;
+    offsetX: number;
     currentPage: number;
     visibleRange: { min: number; max: number };
     prefetchRange: { min: number; max: number };
@@ -641,8 +838,12 @@ export function DocumentViewer({
   const nativePinchLastUpdateRef = useRef(0);
   const inputFocusedRef = useRef(false);
   const [isScrollSettled, setIsScrollSettled] = useState(true);
+  const [isRegionSettled, setIsRegionSettled] = useState(true);
+  const [isScannedDoc, setIsScannedDoc] = useState(false);
+  const consecutiveEmptyTextPagesRef = useRef(0);
   const [firstPageReadyKey, setFirstPageReadyKey] = useState<string | null>(null);
   const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const regionSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const renderSchedulerRef = useRef<ReturnType<typeof createRenderRequestScheduler> | null>(null);
   if (!renderSchedulerRef.current) {
     renderSchedulerRef.current = createRenderRequestScheduler(MAX_CLIENT_CONCURRENT_RENDERS);
@@ -753,10 +954,13 @@ export function DocumentViewer({
   const contentPaddingVertical = compact ? 10 : 20;
   const availableWidth = Math.max(280, windowWidth - (showThumbs && !compact ? 220 : 48));
   const baseWidth = Math.min(availableWidth, 860);
-  const dpi = computeTargetDpi(baseWidth, zoom, compact);
+  const horizontalPadding = compact ? 8 : 16;
+  const uncappedDpi = computeUncappedTargetDpi(baseWidth, zoom, compact);
+  const dpi = computeTargetDpi(baseWidth, zoom, compact, doc.pages[0]);
 
   const markScrolling = useCallback(() => {
     setIsScrollSettled(false);
+    setIsRegionSettled(false);
     if (scrollSettleTimerRef.current !== null) {
       clearTimeout(scrollSettleTimerRef.current);
     }
@@ -764,12 +968,22 @@ export function DocumentViewer({
       scrollSettleTimerRef.current = null;
       setIsScrollSettled(true);
     }, SCROLL_SETTLE_DELAY_MS);
+    if (regionSettleTimerRef.current !== null) {
+      clearTimeout(regionSettleTimerRef.current);
+    }
+    regionSettleTimerRef.current = setTimeout(() => {
+      regionSettleTimerRef.current = null;
+      setIsRegionSettled(true);
+    }, REGION_SETTLE_DELAY_MS);
   }, []);
 
   useEffect(() => {
     return () => {
       if (scrollSettleTimerRef.current !== null) {
         clearTimeout(scrollSettleTimerRef.current);
+      }
+      if (regionSettleTimerRef.current !== null) {
+        clearTimeout(regionSettleTimerRef.current);
       }
       for (const handle of inFlightRenderHandlesRef.current.values()) {
         handle.cancel();
@@ -827,6 +1041,30 @@ export function DocumentViewer({
     }
   }, []);
 
+  const requestPageRegion = useCallback(
+    (input: {
+      docId: string;
+      page: number;
+      xNorm: number;
+      yNorm: number;
+      wNorm: number;
+      hNorm: number;
+      targetWidthPx: number;
+    }) => renderPageRegion(input),
+    [renderPageRegion],
+  );
+
+  const handleTextLayerEmptyResult = useCallback((isEmpty: boolean) => {
+    if (isEmpty) {
+      consecutiveEmptyTextPagesRef.current += 1;
+      if (consecutiveEmptyTextPagesRef.current >= 2) {
+        setIsScannedDoc(true);
+      }
+    } else {
+      consecutiveEmptyTextPagesRef.current = 0;
+    }
+  }, []);
+
   const handleSettledCurrentPage = useCallback(
     (page: number, targetDpi: number) => {
       if (trackDecision.mode !== "paged") return;
@@ -848,12 +1086,14 @@ export function DocumentViewer({
 
     const prefetchPage = async (page: number) => {
       if (cancelled) return;
-      const key = `${doc.docId}|${page}|${dpi}`;
+      const dim = doc.pages[page - 1];
+      const pageDpi = computeTargetDpi(baseWidth, zoom, compact, dim);
+      const key = `${doc.docId}|${page}|${pageDpi}`;
       if (imageCacheRef.current.has(key)) return;
       try {
         await requestPageImage(
           key,
-          { docId: doc.docId, page, dpi, prefetch: false },
+          { docId: doc.docId, page, dpi: pageDpi, prefetch: false },
           2,
           true,
         );
@@ -883,15 +1123,30 @@ export function DocumentViewer({
     };
   }, [trackDecision.mode, firstPageReadyKey, currentPage, doc.docId, doc.pageCount, dpi, requestPageImage]);
 
-  const pageLayouts = useMemo(
-    () =>
-      doc.pages.map((p) => {
-        const displayWidth = Math.round(baseWidth * zoom);
-        const displayHeight = Math.round(displayWidth * (p.heightPt / p.widthPt));
-        return { dim: p, displayWidth, displayHeight };
-      }),
-    [doc.pages, baseWidth, zoom],
-  );
+  const pageLayouts = useMemo(() => {
+    const raw = doc.pages.map((p) => {
+      const displayWidth = Math.round(baseWidth * zoom);
+      const displayHeight = Math.round(displayWidth * (p.heightPt / p.widthPt));
+      const pageDpi = computeTargetDpi(baseWidth, zoom, compact, p);
+      const pagePreviewDpi = computePreviewDpi(p, BASE_PREVIEW_DPI);
+      return {
+        dim: p,
+        displayWidth,
+        displayHeight,
+        pageDpi,
+        pagePreviewDpi,
+        isDpiCapped: pageDpi < uncappedDpi,
+      };
+    });
+    const maxPageWidth = raw.reduce((acc, item) => Math.max(acc, item.displayWidth), 0);
+    let cursorY = contentPaddingVertical;
+    return raw.map((item) => {
+      const pageLeftX = horizontalPadding + Math.max(0, (maxPageWidth - item.displayWidth) / 2);
+      const estimatedTopY = cursorY;
+      cursorY += item.displayHeight + 36;
+      return { ...item, pageLeftX, estimatedTopY };
+    });
+  }, [doc.pages, baseWidth, zoom, compact, uncappedDpi, contentPaddingVertical, horizontalPadding]);
 
   const pageRectInputs = useMemo(
     () => pageLayouts.map((item) => ({ page: item.dim.page, displayHeight: item.displayHeight })),
@@ -998,8 +1253,18 @@ export function DocumentViewer({
         LAZY_WINDOW_RADIUS,
       );
 
+      const vw = viewportWidthRef.current > 0 ? viewportWidthRef.current : availableWidth;
+      const oldContentW = Math.max(vw, Math.round(baseWidth * prevZoom) + horizontalPadding * 2);
+      const newContentW = Math.max(vw, Math.round(baseWidth * nextZoom) + horizontalPadding * 2);
+      let targetOffsetX = 0;
+      if (nextZoom > 1.0 && newContentW > vw) {
+        const ratioX = (scrollXRef.current + vw / 2) / Math.max(1, oldContentW);
+        targetOffsetX = Math.max(0, Math.min(newContentW - vw, ratioX * newContentW - vw / 2));
+      }
+
       pendingZoomScrollRef.current = {
         offset: targetOffset,
+        offsetX: targetOffsetX,
         currentPage: nextWin.currentPage,
         visibleRange: nextWin.visibleRange,
         prefetchRange: nextWin.prefetchRange,
@@ -1007,8 +1272,10 @@ export function DocumentViewer({
 
       zoomRef.current = nextZoom;
       scrollYRef.current = targetOffset;
+      scrollXRef.current = targetOffsetX;
       programmaticScrollUntilRef.current = Date.now() + 250;
       pageMeasurementsRef.current.clear();
+      markScrolling();
 
       setZoom(nextZoom);
       setCurrentPage(nextWin.currentPage);
@@ -1018,7 +1285,7 @@ export function DocumentViewer({
       setVisibleRange(nextWin.visibleRange);
       setPrefetchRange(nextWin.prefetchRange);
     },
-    [doc.pages, baseWidth, contentPaddingVertical],
+    [doc.pages, baseWidth, contentPaddingVertical, availableWidth, horizontalPadding, markScrolling],
   );
 
   useLayoutEffect(() => {
@@ -1026,6 +1293,10 @@ export function DocumentViewer({
     if (!pending) return;
     (scrollContainerRef.current as ScrollViewHandle | null)?.scrollTo?.({
       y: pending.offset,
+      animated: false,
+    });
+    (hScrollContainerRef.current as ScrollViewHandle | null)?.scrollTo?.({
+      x: pending.offsetX,
       animated: false,
     });
     const timer = setTimeout(() => {
@@ -1043,7 +1314,16 @@ export function DocumentViewer({
       y: pending.offset,
       animated: false,
     });
+    (hScrollContainerRef.current as ScrollViewHandle | null)?.scrollTo?.({
+      x: pending.offsetX,
+      animated: false,
+    });
   }, []);
+
+  const handleToggleSmartZoom = useCallback(() => {
+    const target = zoomRef.current < 1.5 ? 2.0 : 1.0;
+    applyZoomAnchored(target);
+  }, [applyZoomAnchored]);
 
   const handleZoomOut = useCallback(() => {
     const curr = zoomRef.current;
@@ -1195,6 +1475,46 @@ export function DocumentViewer({
     el.addEventListener("touchend", onTouchEnd);
     el.addEventListener("touchcancel", onTouchEnd);
 
+    let dragState: { startX: number; startY: number; scrollX: number; scrollY: number } | null = null;
+    const onMouseDown = (rawEvt: unknown) => {
+      const e = rawEvt as {
+        button?: number;
+        clientX?: number;
+        clientY?: number;
+        target?: { closest?: (sel: string) => unknown; tagName?: string } | null;
+      };
+      if (e.button !== 0 || zoomRef.current <= 1.0) return;
+      const tag = e.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON") return;
+      if (e.target?.closest?.(".office-reader-text-layer")) return;
+      dragState = {
+        startX: e.clientX ?? 0,
+        startY: e.clientY ?? 0,
+        scrollX: scrollXRef.current,
+        scrollY: scrollYRef.current,
+      };
+    };
+    const onMouseMove = (rawEvt: unknown) => {
+      if (!dragState) return;
+      const e = rawEvt as { clientX?: number; clientY?: number; preventDefault?: () => void };
+      e.preventDefault?.();
+      const dx = (e.clientX ?? 0) - dragState.startX;
+      const dy = (e.clientY ?? 0) - dragState.startY;
+      const nextX = Math.max(0, dragState.scrollX - dx);
+      const nextY = Math.max(0, dragState.scrollY - dy);
+      scrollXRef.current = nextX;
+      scrollYRef.current = nextY;
+      markScrolling();
+      (hScrollContainerRef.current as ScrollViewHandle | null)?.scrollTo?.({ x: nextX, animated: false });
+      (scrollContainerRef.current as ScrollViewHandle | null)?.scrollTo?.({ y: nextY, animated: false });
+    };
+    const onMouseUp = () => {
+      dragState = null;
+    };
+    el.addEventListener("mousedown", onMouseDown as never);
+    (g as { addEventListener?: (t: string, fn: (e: unknown) => void) => void })?.addEventListener?.("mousemove", onMouseMove);
+    (g as { addEventListener?: (t: string, fn: (e: unknown) => void) => void })?.addEventListener?.("mouseup", onMouseUp);
+
     return () => {
       cancelRaf(wheelRafRef.current);
       wheelRafRef.current = null;
@@ -1212,6 +1532,9 @@ export function DocumentViewer({
       el.removeEventListener?.("touchmove", onTouchMove, { passive: false });
       el.removeEventListener?.("touchend", onTouchEnd);
       el.removeEventListener?.("touchcancel", onTouchEnd);
+      el.removeEventListener?.("mousedown", onMouseDown as never);
+      (g as { removeEventListener?: (t: string, fn: (e: unknown) => void) => void })?.removeEventListener?.("mousemove", onMouseMove);
+      (g as { removeEventListener?: (t: string, fn: (e: unknown) => void) => void })?.removeEventListener?.("mouseup", onMouseUp);
     };
   }, [trackDecision.mode, applyZoomAnchored]);
 
@@ -1284,13 +1607,21 @@ export function DocumentViewer({
     textCacheRef.current.clear();
     visiblePagesRef.current.clear();
     pageMeasurementsRef.current.clear();
+    scrollXRef.current = 0;
     scrollYRef.current = 0;
+    consecutiveEmptyTextPagesRef.current = 0;
+    setIsScannedDoc(false);
     programmaticScrollUntilRef.current = 0;
     if (scrollSettleTimerRef.current !== null) {
       clearTimeout(scrollSettleTimerRef.current);
       scrollSettleTimerRef.current = null;
     }
+    if (regionSettleTimerRef.current !== null) {
+      clearTimeout(regionSettleTimerRef.current);
+      regionSettleTimerRef.current = null;
+    }
     setIsScrollSettled(true);
+    setIsRegionSettled(true);
     for (const handle of inFlightRenderHandlesRef.current.values()) {
       handle.cancel();
     }
@@ -1390,7 +1721,7 @@ export function DocumentViewer({
     for (let p = start; p <= end; p++) {
       if (thumbMap[p]) continue;
       const thumbHandle = renderSchedulerRef.current!.schedule(`thumb:${doc.docId}|${p}`, 1, () =>
-        renderPage({ docId: doc.docId, page: p, dpi: PREVIEW_DPI, prefetch: false }),
+        renderPage({ docId: doc.docId, page: p, dpi: computePreviewDpi(doc.pages[p - 1], BASE_PREVIEW_DPI), prefetch: false }),
       );
       handles.push(thumbHandle);
       void thumbHandle.promise
@@ -2037,13 +2368,36 @@ export function DocumentViewer({
             onTouchCancel={handleNativeTouchEnd}
             contentContainerStyle={{
               paddingVertical: contentPaddingVertical,
-              paddingHorizontal: compact ? 8 : 16,
+              paddingHorizontal: horizontalPadding,
               alignItems: "center",
             }}
           >
-            <ScrollView horizontal={zoom > 1.0} contentContainerStyle={{ alignItems: "center" }}>
+            <ScrollView
+              ref={hScrollContainerRef as never}
+              horizontal
+              scrollEnabled={!isPinching && zoom > 1.0}
+              showsHorizontalScrollIndicator={zoom > 1.0}
+              scrollEventThrottle={16}
+              onLayout={(e) => {
+                const w = e.nativeEvent.layout.width;
+                if (w > 0) viewportWidthRef.current = w;
+              }}
+              onScroll={(e) => {
+                scrollXRef.current = Math.max(0, e.nativeEvent.contentOffset.x);
+                markScrolling();
+              }}
+              onScrollEndDrag={(e) => {
+                scrollXRef.current = Math.max(0, e.nativeEvent.contentOffset.x);
+                markScrolling();
+              }}
+              onMomentumScrollEnd={(e) => {
+                scrollXRef.current = Math.max(0, e.nativeEvent.contentOffset.x);
+                markScrolling();
+              }}
+              contentContainerStyle={{ alignItems: "center" }}
+            >
               <View style={{ alignItems: "center" }}>
-                {pageLayouts.map(({ dim, displayWidth, displayHeight }) => {
+                {pageLayouts.map(({ dim, displayWidth, displayHeight, pageDpi, pagePreviewDpi, isDpiCapped, pageLeftX, estimatedTopY }) => {
                   const isNearViewport = dim.page >= windowMin && dim.page <= windowMax;
                   const isVisible = dim.page >= visibleRange.min && dim.page <= visibleRange.max;
                   return (
@@ -2052,21 +2406,36 @@ export function DocumentViewer({
                       docId={doc.docId}
                       pageCount={doc.pageCount}
                       dim={dim}
-                      dpi={dpi}
+                      dpi={pageDpi}
+                      previewDpi={pagePreviewDpi}
+                      isDpiCapped={isDpiCapped}
+                      zoom={zoom}
                       displayWidth={displayWidth}
                       displayHeight={displayHeight}
+                      pageLeftX={pageLeftX}
+                      estimatedTopY={estimatedTopY}
                       isNearViewport={isNearViewport}
                       isVisible={isVisible}
                       isCurrentPage={dim.page === currentPage}
                       isScrollSettled={isScrollSettled}
+                      isRegionSettled={isRegionSettled}
+                      isScannedDoc={isScannedDoc}
                       theme={theme}
                       imageCacheRef={imageCacheRef}
                       latestImageCacheRef={latestImageCacheRef}
                       textCacheRef={textCacheRef}
+                      scrollXRef={scrollXRef}
+                      scrollYRef={scrollYRef}
+                      viewportWidthRef={viewportWidthRef}
+                      viewportHeightRef={viewportHeightRef}
+                      pageMeasurementsRef={pageMeasurementsRef}
                       requestPageImage={requestPageImage}
+                      requestPageRegion={requestPageRegion}
                       cancelQueuedPageImage={cancelQueuedPageImage}
                       onSettledCurrentPage={handleSettledCurrentPage}
                       getPageTextLayer={getPageTextLayer}
+                      onTextLayerEmptyResult={handleTextLayerEmptyResult}
+                      onToggleSmartZoom={handleToggleSmartZoom}
                       registerNode={registerPageNode}
                       onPageLayout={handlePageLayout}
                     />

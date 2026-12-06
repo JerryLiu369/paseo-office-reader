@@ -1,3 +1,5 @@
+import { computeSafeRenderDpi, getStage2Limits, PREVIEW_LIMITS } from "../shared/render-limits";
+
 export interface PageLayoutRect {
   page: number;
   y: number;
@@ -133,7 +135,7 @@ export function computeScrollWindow(
   };
 }
 
-export function computeTargetDpi(containerWidth: number, zoom: number, compact = false): number {
+export function computeUncappedTargetDpi(containerWidth: number, zoom: number, compact = false): number {
   const safeWidth = Number.isFinite(containerWidth) && containerWidth > 0 ? containerWidth : compact ? 360 : 860;
   const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1.0;
 
@@ -148,6 +150,102 @@ export function computeTargetDpi(containerWidth: number, zoom: number, compact =
 
   const scaled = Math.round((baseDpi * safeZoom) / 4) * 4;
   return Math.max(72, Math.min(220, scaled));
+}
+
+export function computeTargetDpi(
+  containerWidth: number,
+  zoom: number,
+  compact = false,
+  pageDim?: { widthPt: number; heightPt: number },
+): number {
+  const requestedDpi = computeUncappedTargetDpi(containerWidth, zoom, compact);
+  if (!pageDim) return requestedDpi;
+  const limits = getStage2Limits(compact);
+  return computeSafeRenderDpi({
+    widthPt: pageDim.widthPt,
+    heightPt: pageDim.heightPt,
+    requestedDpi,
+    maxDimPx: limits.maxDimPx,
+    maxPixels: limits.maxPixels,
+  });
+}
+
+export function computePreviewDpi(
+  pageDim?: { widthPt: number; heightPt: number },
+  basePreviewDpi = 54,
+): number {
+  if (!pageDim) return basePreviewDpi;
+  return computeSafeRenderDpi({
+    widthPt: pageDim.widthPt,
+    heightPt: pageDim.heightPt,
+    requestedDpi: basePreviewDpi,
+    maxDimPx: PREVIEW_LIMITS.maxDimPx,
+    maxPixels: PREVIEW_LIMITS.maxPixels,
+  });
+}
+
+export interface VisibleRegionInput {
+  scrollX: number;
+  scrollY: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  pageLeftX: number;
+  pageTopY: number;
+  displayWidth: number;
+  displayHeight: number;
+  overscan?: number;
+}
+
+export interface NormalizedRegion {
+  xNorm: number;
+  yNorm: number;
+  wNorm: number;
+  hNorm: number;
+}
+
+export function computeVisiblePageRegion({
+  scrollX,
+  scrollY,
+  viewportWidth,
+  viewportHeight,
+  pageLeftX,
+  pageTopY,
+  displayWidth,
+  displayHeight,
+  overscan = 0.1,
+}: VisibleRegionInput): NormalizedRegion | null {
+  if (displayWidth <= 0 || displayHeight <= 0 || viewportWidth <= 0 || viewportHeight <= 0) {
+    return null;
+  }
+  const safeScrollX = Number.isFinite(scrollX) ? Math.max(0, scrollX) : 0;
+  const safeScrollY = Number.isFinite(scrollY) ? Math.max(0, scrollY) : 0;
+  const visLeft = Math.max(0, safeScrollX - pageLeftX);
+  const visRight = Math.min(displayWidth, safeScrollX + viewportWidth - pageLeftX);
+  const visTop = Math.max(0, safeScrollY - pageTopY);
+  const visBottom = Math.min(displayHeight, safeScrollY + viewportHeight - pageTopY);
+
+  if (visRight <= visLeft || visBottom <= visTop) {
+    return null;
+  }
+
+  const rawX = visLeft / displayWidth;
+  const rawY = visTop / displayHeight;
+  const rawW = (visRight - visLeft) / displayWidth;
+  const rawH = (visBottom - visTop) / displayHeight;
+
+  const padX = rawW * overscan;
+  const padY = rawH * overscan;
+  const xNorm = Math.max(0, rawX - padX);
+  const yNorm = Math.max(0, rawY - padY);
+  const x2 = Math.min(1, rawX + rawW + padX);
+  const y2 = Math.min(1, rawY + rawH + padY);
+
+  return {
+    xNorm,
+    yNorm,
+    wNorm: Math.max(0.01, x2 - xNorm),
+    hNorm: Math.max(0.01, y2 - yNorm),
+  };
 }
 
 export interface ScheduledTaskHandle<T> {

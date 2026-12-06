@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpus, tmpdir } from "node:os";
+import { chmodSync } from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import test from "node:test";
@@ -727,5 +728,139 @@ test("10. Excel, Word, and PowerPoint paths return clean preview error on ZIP li
     if (prevSoffice === undefined) delete process.env.PASEO_OFFICE_READER_SOFFICE;
     else process.env.PASEO_OFFICE_READER_SOFFICE = prevSoffice;
     tools.resetToolProbeCache();
+  }
+});
+
+test("11. Dynamic DPI calculation, JPEG quality & client render request scheduler", async () => {
+  // Mobile portrait (compact / <= 480px): base 96..108, scales with zoom, capped at 220
+  const mobile360 = scrollMath.computeTargetDpi(360, 1.0, true);
+  assert.equal(mobile360 >= 96 && mobile360 <= 108, true, `expected 96..108, got ${mobile360}`);
+  const mobile480 = scrollMath.computeTargetDpi(480, 1.0, false);
+  assert.equal(mobile480 >= 96 && mobile480 <= 108, true, `expected 96..108, got ${mobile480}`);
+
+  // Desktop (> 480px, non-compact): base 132..144, capped at 220 at 200% zoom
+  const desktop520 = scrollMath.computeTargetDpi(520, 1.0, false);
+  assert.equal(desktop520 >= 132 && desktop520 <= 144, true, `expected 132..144, got ${desktop520}`);
+  const desktop860 = scrollMath.computeTargetDpi(860, 1.0, false);
+  assert.equal(desktop860 >= 132 && desktop860 <= 144, true, `expected 132..144, got ${desktop860}`);
+  const desktopZoom2x = scrollMath.computeTargetDpi(860, 2.0, false);
+  assert.equal(desktopZoom2x, 220);
+
+  // JPEG quality tuning: 78 normally, 82 for high-DPI >= 180
+  assert.equal(pdfRenderer.jpegQualityForDpi(100), 78);
+  assert.equal(pdfRenderer.jpegQualityForDpi(144), 78);
+  assert.equal(pdfRenderer.jpegQualityForDpi(180), 82);
+  assert.equal(pdfRenderer.jpegQualityForDpi(220), 82);
+
+  // Client render scheduler: max 3 concurrent, priority 0 ahead of priority 1, cancel unstarted
+  const scheduler = scrollMath.createRenderRequestScheduler(3);
+  let active = 0;
+  let peakActive = 0;
+  const startedOrder = [];
+  const resolvers = new Map();
+
+  const makeTask = (name, priority) =>
+    scheduler.schedule(name, priority, () => {
+      active++;
+      peakActive = Math.max(peakActive, active);
+      startedOrder.push(name);
+      return new Promise((resolve) => {
+        resolvers.set(name, () => {
+          active--;
+          resolve(name);
+        });
+      });
+    });
+
+  // Fill 3 active slots
+  const t1 = makeTask("t1", 1);
+  const t2 = makeTask("t2", 1);
+  const t3 = makeTask("t3", 1);
+  // Queue low-priority tasks + 1 cancelled + 1 high-priority task
+  const t4 = makeTask("t4-low", 1);
+  const t5 = makeTask("t5-cancelled", 1);
+  const t6 = makeTask("t6-high", 0);
+
+  assert.equal(scheduler.getStats().active, 3);
+  assert.equal(scheduler.getStats().queued, 3);
+
+  // Cancel t5 before it starts
+  t5.cancel();
+  await assert.rejects(() => t5.promise, /Cancelled render request/);
+  assert.equal(scheduler.getStats().queued, 2);
+
+  // Finish t1..t3 -> t6-high must start before t4-low
+  resolvers.get("t1")();
+  resolvers.get("t2")();
+  resolvers.get("t3")();
+  await Promise.all([t1.promise, t2.promise, t3.promise]);
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(peakActive <= 3, true);
+  assert.equal(startedOrder[3], "t6-high");
+  assert.equal(startedOrder[4], "t4-low");
+
+  resolvers.get("t6-high")();
+  resolvers.get("t4-low")();
+  await Promise.all([t6.promise, t4.promise]);
+});
+
+test("12. Server render queue: 4-way concurrency, priority preemption & stale prefetch trimming", async () => {
+  const expectedMax = Math.min(4, Math.max(2, cpus().length));
+  assert.equal(pdfRenderer.MAX_CONCURRENT_RENDERS, expectedMax);
+  assert.equal(pdfRenderer.MAX_QUEUED_PREFETCH_JOBS, 6);
+
+  // Mock slow pdftoppm script so we can deterministically inspect the queue
+  const mockPdftoppm = path.join(tmpRoot, "mock-pdftoppm.sh");
+  writeFileSync(
+    mockPdftoppm,
+    "#!/usr/bin/env bash\nsleep 0.25\nprintf \xff\xd8\xff\xd9\n",
+  );
+  chmodSync(mockPdftoppm, 0o755);
+
+  const prevPdftoppm = process.env.PASEO_OFFICE_READER_PDFTOPPM;
+  process.env.PASEO_OFFICE_READER_PDFTOPPM = mockPdftoppm;
+  tools.resetToolProbeCache();
+  pdfRenderer.clearPdfPageCache();
+
+  try {
+    const pages = Array.from({ length: 20 }, (_, i) => ({
+      page: i + 1,
+      widthPt: 595.28,
+      heightPt: 841.89,
+    }));
+    const docKey = "queue-test-doc";
+    const fakePdf = path.join(tmpRoot, "queue-test.pdf");
+
+    // Occupy all active worker slots (MAX_CONCURRENT_RENDERS)
+    const activePromises = [];
+    for (let p = 1; p <= expectedMax; p++) {
+      activePromises.push(pdfRenderer.renderPdfPage(docKey, fakePdf, pages, p, 104, false));
+    }
+
+    // Enqueue 9 prefetch jobs across pages 6, 10, 14 -> should be trimmed to <= 6
+    pdfRenderer.schedulePrefetch(docKey, fakePdf, pages, 6, 104);  // queues 7, 8, 5
+    pdfRenderer.schedulePrefetch(docKey, fakePdf, pages, 10, 104); // queues 11, 12, 9
+    pdfRenderer.schedulePrefetch(docKey, fakePdf, pages, 14, 104); // queues 15, 16, 13
+
+    // Enqueue a high-priority interactive render for page 20 -> must jump ahead of all prefetch jobs
+    const highPromise = pdfRenderer.renderPdfPage(docKey, fakePdf, pages, 20, 104, false);
+
+    const snap = pdfRenderer.getRenderQueueSnapshot();
+    assert.equal(snap.activeWorkers, expectedMax);
+    assert.equal(snap.queuedHighCount, 1);
+    assert.equal(snap.queuedKeys[0], `${docKey}|20|104`);
+    assert.equal(snap.queuedPrefetchCount <= 6, true, `expected <= 6 prefetch jobs, got ${snap.queuedPrefetchCount}`);
+
+    const highRes = await highPromise;
+    assert.equal(highRes.page, 20);
+    await Promise.allSettled(activePromises);
+    // Allow remaining queued mock renders to drain cleanly before restoring env
+    await new Promise((r) => setTimeout(r, 800));
+  } finally {
+    if (prevPdftoppm === undefined) delete process.env.PASEO_OFFICE_READER_PDFTOPPM;
+    else process.env.PASEO_OFFICE_READER_PDFTOPPM = prevPdftoppm;
+    tools.resetToolProbeCache();
+    pdfRenderer.clearPdfPageCache();
   }
 });

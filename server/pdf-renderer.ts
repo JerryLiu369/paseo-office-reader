@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import os from "node:os";
 import { promisify } from "node:util";
 import type { PageDimension, PageTextLayer, TextLine, TextWord } from "../shared/contracts";
 import { getPdfinfoCommand, getPdftoppmCommand, getPdftotextCommand } from "./tools";
@@ -8,7 +9,12 @@ const execFileAsync = promisify(execFile);
 
 const MAX_PAGE_CACHE_ENTRIES = 64;
 const MAX_TEXT_LAYER_CACHE_ENTRIES = 64;
-const MAX_CONCURRENT_RENDERS = 2;
+export const MAX_CONCURRENT_RENDERS = Math.min(4, Math.max(2, os.cpus().length));
+export const MAX_QUEUED_PREFETCH_JOBS = 6;
+
+export function jpegQualityForDpi(dpi: number): number {
+  return dpi >= 180 ? 82 : 78;
+}
 
 export interface PdfMetadata {
   pageCount: number;
@@ -157,7 +163,7 @@ function runPdftoppmToJpegBuffer(pdfPath: string, page: number, dpi: number): Pr
     const args = [
       "-jpeg",
       "-jpegopt",
-      "quality=88",
+      `quality=${jpegQualityForDpi(dpi)}`,
       "-r",
       String(dpi),
       "-f",
@@ -223,6 +229,46 @@ function drainQueue(): void {
   }
 }
 
+function trimPrefetchQueue(maxPrefetch = MAX_QUEUED_PREFETCH_JOBS): number {
+  let prefetchCount = 0;
+  for (const job of renderQueue) {
+    if (job.priority > 0) prefetchCount++;
+  }
+  let evicted = 0;
+  while (prefetchCount > maxPrefetch) {
+    const oldestPrefetchIdx = renderQueue.findIndex((j) => j.priority > 0);
+    if (oldestPrefetchIdx === -1) break;
+    const [removed] = renderQueue.splice(oldestPrefetchIdx, 1);
+    prefetchCount--;
+    evicted++;
+    inFlightRenders.delete(removed.key);
+    removed.reject(new Error(`Prefetch job evicted for page ${removed.page}`));
+  }
+  return evicted;
+}
+
+export function getRenderQueueSnapshot(): {
+  activeWorkers: number;
+  queuedKeys: string[];
+  queuedHighCount: number;
+  queuedPrefetchCount: number;
+  maxConcurrent: number;
+} {
+  let queuedHighCount = 0;
+  let queuedPrefetchCount = 0;
+  for (const j of renderQueue) {
+    if (j.priority === 0) queuedHighCount++;
+    else queuedPrefetchCount++;
+  }
+  return {
+    activeWorkers,
+    queuedKeys: renderQueue.map((j) => j.key),
+    queuedHighCount,
+    queuedPrefetchCount,
+    maxConcurrent: MAX_CONCURRENT_RENDERS,
+  };
+}
+
 function enqueueRender(
   cacheKey: string,
   pdfPath: string,
@@ -236,13 +282,14 @@ function enqueueRender(
   if (existing) {
     if (priority === 0) {
       const queuedIdx = renderQueue.findIndex((j) => j.key === cacheKey);
-      if (queuedIdx > 0) {
+      if (queuedIdx !== -1) {
         const [item] = renderQueue.splice(queuedIdx, 1);
         item.priority = 0;
         const firstLow = renderQueue.findIndex((j) => j.priority > 0);
         if (firstLow === -1) renderQueue.push(item);
         else renderQueue.splice(firstLow, 0, item);
       }
+      trimPrefetchQueue(MAX_QUEUED_PREFETCH_JOBS);
     }
     return existing;
   }
@@ -264,8 +311,10 @@ function enqueueRender(
       const firstLow = renderQueue.findIndex((j) => j.priority > 0);
       if (firstLow === -1) renderQueue.push(job);
       else renderQueue.splice(firstLow, 0, job);
+      trimPrefetchQueue(MAX_QUEUED_PREFETCH_JOBS);
     } else {
       renderQueue.push(job);
+      trimPrefetchQueue(MAX_QUEUED_PREFETCH_JOBS);
     }
     drainQueue();
   });

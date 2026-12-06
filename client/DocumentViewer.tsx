@@ -6,7 +6,14 @@ import type { LayoutChangeEvent, NativeScrollEvent, NativeSyntheticEvent } from 
 import { ActivityIndicator, Image, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import type { OpenDocumentResult, PageDimension, PageTextLayer } from "../shared/contracts";
 import { getPageTextLayerRpc, getPageTextRpc, renderPageRpc, searchPdfRpc } from "../shared/contracts";
-import { buildPageRects, computeScrollWindow, type MeasuredPageLayout } from "./scroll-math";
+import {
+  buildPageRects,
+  computeScrollWindow,
+  computeTargetDpi,
+  createRenderRequestScheduler,
+  type MeasuredPageLayout,
+  type ScheduledTaskHandle,
+} from "./scroll-math";
 
 type PdfDoc = Extract<OpenDocumentResult, { mode: "pdf" }>;
 type Theme = PluginHostProps["theme"];
@@ -62,14 +69,10 @@ const ZOOM_LEVELS = [0.75, 1.0, 1.25, 1.5, 2.0] as const;
 const MAX_CLIENT_IMAGE_CACHE = 32;
 const MAX_CLIENT_TEXT_CACHE = 32;
 const LAZY_WINDOW_RADIUS = 2;
-
-function dpiForZoom(zoom: number): number {
-  if (zoom <= 0.75) return 110;
-  if (zoom <= 1.0) return 144;
-  if (zoom <= 1.25) return 175;
-  if (zoom <= 1.5) return 200;
-  return 240;
-}
+const MAX_CLIENT_CONCURRENT_RENDERS = 3;
+const BUFFER_PAGE_DEBOUNCE_MS = 120;
+const SCROLL_SETTLE_DELAY_MS = 120;
+const TEXT_LAYER_SETTLE_DELAY_MS = 450;
 
 function lruPut<V>(cache: Map<string, V>, key: string, val: V, maxEntries: number): void {
   if (cache.has(key)) {
@@ -176,10 +179,13 @@ const PageSlot = memo(function PageSlot({
   displayHeight,
   isNearViewport,
   isVisible,
+  isCurrentPage,
+  isScrollSettled,
   theme,
   imageCacheRef,
   textCacheRef,
-  renderPage,
+  requestPageImage,
+  cancelQueuedPageImage,
   getPageTextLayer,
   registerNode,
   onPageLayout,
@@ -192,10 +198,17 @@ const PageSlot = memo(function PageSlot({
   displayHeight: number;
   isNearViewport: boolean;
   isVisible: boolean;
+  isCurrentPage: boolean;
+  isScrollSettled: boolean;
   theme: Theme;
   imageCacheRef: React.MutableRefObject<Map<string, CachedClientPage>>;
   textCacheRef: React.MutableRefObject<Map<string, PageTextLayer>>;
-  renderPage: (input: { docId: string; page: number; dpi: number; prefetch: boolean }) => Promise<CachedClientPage>;
+  requestPageImage: (
+    imageKey: string,
+    input: { docId: string; page: number; dpi: number; prefetch: boolean },
+    priority: number,
+  ) => Promise<CachedClientPage>;
+  cancelQueuedPageImage: (imageKey: string) => void;
   getPageTextLayer: (input: { docId: string; page: number }) => Promise<PageTextLayer>;
   registerNode: (page: number, node: unknown) => void;
   onPageLayout: (page: number, y: number, height: number) => void;
@@ -218,66 +231,111 @@ const PageSlot = memo(function PageSlot({
   }, [textKey, textCacheRef]);
 
   useEffect(() => {
-    if (!isNearViewport) return;
+    if (!isNearViewport) {
+      cancelQueuedPageImage(imageKey);
+      return;
+    }
+
     let cancelled = false;
+    let bufferTimer: ReturnType<typeof setTimeout> | null = null;
     const cached = imageCacheRef.current.get(imageKey);
     if (cached) {
       setPageData(cached);
       setLoading(false);
       setError(null);
-      if (isVisible) {
-        void renderPage({ docId, page: dim.page, dpi, prefetch: true }).catch(() => {});
+      if (isCurrentPage && isScrollSettled) {
+        void requestPageImage(
+          `prefetch:${imageKey}`,
+          { docId, page: dim.page, dpi, prefetch: true },
+          1,
+        ).catch(() => {});
       }
       return;
     }
 
-    setLoading(true);
-    setError(null);
-    void renderPage({ docId, page: dim.page, dpi, prefetch: isVisible })
-      .then((res) => {
-        if (cancelled) return;
-        const entry: CachedClientPage = {
-          dataUri: res.dataUri,
-          widthPt: res.widthPt,
-          heightPt: res.heightPt,
-        };
-        lruPut(imageCacheRef.current, imageKey, entry, MAX_CLIENT_IMAGE_CACHE);
-        setPageData(entry);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setError(err instanceof Error ? err.message : String(err));
-        setLoading(false);
-      });
+    const startFetch = (priority: number, prefetch: boolean) => {
+      setLoading(true);
+      setError(null);
+      void requestPageImage(imageKey, { docId, page: dim.page, dpi, prefetch }, priority)
+        .then((res) => {
+          if (cancelled) return;
+          const entry: CachedClientPage = {
+            dataUri: res.dataUri,
+            widthPt: res.widthPt,
+            heightPt: res.heightPt,
+          };
+          lruPut(imageCacheRef.current, imageKey, entry, MAX_CLIENT_IMAGE_CACHE);
+          setPageData(entry);
+          setLoading(false);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          if (err instanceof Error && err.message.startsWith("Cancelled render request:")) {
+            setLoading(false);
+            return;
+          }
+          setError(err instanceof Error ? err.message : String(err));
+          setLoading(false);
+        });
+    };
+
+    if (isVisible) {
+      // Viewport page: request immediately with highest priority; only trigger server prefetch once settled
+      startFetch(0, isCurrentPage && isScrollSettled);
+    } else {
+      // Buffer page: debounce 120ms so fast scrolling skips passed-by pages
+      bufferTimer = setTimeout(() => {
+        if (!cancelled) {
+          startFetch(1, false);
+        }
+      }, BUFFER_PAGE_DEBOUNCE_MS);
+    }
 
     return () => {
       cancelled = true;
+      if (bufferTimer !== null) {
+        clearTimeout(bufferTimer);
+      }
     };
-  }, [isNearViewport, isVisible, docId, dim.page, dpi, imageKey, imageCacheRef, renderPage]);
+  }, [
+    isNearViewport,
+    isVisible,
+    isCurrentPage,
+    isScrollSettled,
+    docId,
+    dim.page,
+    dpi,
+    imageKey,
+    imageCacheRef,
+    requestPageImage,
+    cancelQueuedPageImage,
+  ]);
 
   useEffect(() => {
-    if (!isNearViewport) return;
     if (Platform.OS !== "web") return;
     const cached = textCacheRef.current.get(textKey);
     if (cached) {
       setTextLayer(cached);
       return;
     }
+    if (!isVisible || !isScrollSettled) return;
 
     let cancelled = false;
-    void getPageTextLayer({ docId, page: dim.page })
-      .then((res) => {
-        if (cancelled) return;
-        lruPut(textCacheRef.current, textKey, res, MAX_CLIENT_TEXT_CACHE);
-        setTextLayer(res);
-      })
-      .catch(() => {});
+    const timer = setTimeout(() => {
+      void getPageTextLayer({ docId, page: dim.page })
+        .then((res) => {
+          if (cancelled) return;
+          lruPut(textCacheRef.current, textKey, res, MAX_CLIENT_TEXT_CACHE);
+          setTextLayer(res);
+        })
+        .catch(() => {});
+    }, TEXT_LAYER_SETTLE_DELAY_MS);
 
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [isNearViewport, docId, dim.page, textKey, textCacheRef, getPageTextLayer]);
+  }, [isVisible, isScrollSettled, docId, dim.page, textKey, textCacheRef, getPageTextLayer]);
 
   const setRef = useCallback(
     (node: unknown) => {
@@ -411,12 +469,70 @@ export function DocumentViewer({
   const viewportHeightRef = useRef<number>(0);
   const programmaticScrollUntilRef = useRef<number>(0);
   const inputFocusedRef = useRef(false);
+  const [isScrollSettled, setIsScrollSettled] = useState(true);
+  const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const renderSchedulerRef = useRef<ReturnType<typeof createRenderRequestScheduler> | null>(null);
+  if (!renderSchedulerRef.current) {
+    renderSchedulerRef.current = createRenderRequestScheduler(MAX_CLIENT_CONCURRENT_RENDERS);
+  }
+  const inFlightRenderHandlesRef = useRef<Map<string, ScheduledTaskHandle<CachedClientPage>>>(new Map());
 
   const zoom = ZOOM_LEVELS[zoomIdx];
-  const dpi = dpiForZoom(zoom);
   const contentPaddingVertical = compact ? 10 : 20;
   const availableWidth = Math.max(280, windowWidth - (showThumbs && !compact ? 220 : 48));
   const baseWidth = Math.min(availableWidth, 860);
+  const dpi = computeTargetDpi(baseWidth, zoom, compact);
+
+  const markScrolling = useCallback(() => {
+    setIsScrollSettled(false);
+    if (scrollSettleTimerRef.current !== null) {
+      clearTimeout(scrollSettleTimerRef.current);
+    }
+    scrollSettleTimerRef.current = setTimeout(() => {
+      scrollSettleTimerRef.current = null;
+      setIsScrollSettled(true);
+    }, SCROLL_SETTLE_DELAY_MS);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollSettleTimerRef.current !== null) {
+        clearTimeout(scrollSettleTimerRef.current);
+      }
+    };
+  }, []);
+
+  const requestPageImage = useCallback(
+    (
+      imageKey: string,
+      input: { docId: string; page: number; dpi: number; prefetch: boolean },
+      priority: number,
+    ): Promise<CachedClientPage> => {
+      const existing = inFlightRenderHandlesRef.current.get(imageKey);
+      if (existing) {
+        if (priority === 0) {
+          existing.setPriority(0);
+        }
+        return existing.promise;
+      }
+      const handle = renderSchedulerRef.current!.schedule(imageKey, priority, () => renderPage(input));
+      inFlightRenderHandlesRef.current.set(imageKey, handle);
+      void handle.promise.finally(() => {
+        if (inFlightRenderHandlesRef.current.get(imageKey) === handle) {
+          inFlightRenderHandlesRef.current.delete(imageKey);
+        }
+      });
+      return handle.promise;
+    },
+    [renderPage],
+  );
+
+  const cancelQueuedPageImage = useCallback((imageKey: string) => {
+    const existing = inFlightRenderHandlesRef.current.get(imageKey);
+    if (existing) {
+      existing.cancel();
+    }
+  }, []);
 
   const pageLayouts = useMemo(
     () =>
@@ -516,6 +632,15 @@ export function DocumentViewer({
     pageMeasurementsRef.current.clear();
     scrollYRef.current = 0;
     programmaticScrollUntilRef.current = 0;
+    if (scrollSettleTimerRef.current !== null) {
+      clearTimeout(scrollSettleTimerRef.current);
+      scrollSettleTimerRef.current = null;
+    }
+    setIsScrollSettled(true);
+    for (const handle of inFlightRenderHandlesRef.current.values()) {
+      handle.cancel();
+    }
+    inFlightRenderHandlesRef.current.clear();
   }, [doc.docId, doc.pageCount]);
 
   // Web fallback: IntersectionObserver when ScrollView viewport height is not yet measured
@@ -544,6 +669,7 @@ export function DocumentViewer({
           const sorted = Array.from(visiblePagesRef.current).sort((a, b) => a - b);
           const min = sorted[0];
           const max = sorted[sorted.length - 1];
+          markScrolling();
           setVisibleRange((prev) => (prev.min === min && prev.max === max ? prev : { min, max }));
           const pMin = Math.max(1, min - LAZY_WINDOW_RADIUS);
           const pMax = Math.min(doc.pageCount, max + LAZY_WINDOW_RADIUS);
@@ -610,7 +736,10 @@ export function DocumentViewer({
     const end = Math.min(doc.pageCount, currentPage + 6);
     for (let p = start; p <= end; p++) {
       if (thumbMap[p]) continue;
-      void renderPage({ docId: doc.docId, page: p, dpi: 54, prefetch: false })
+      const thumbHandle = renderSchedulerRef.current!.schedule(`thumb:${doc.docId}|${p}`, 1, () =>
+        renderPage({ docId: doc.docId, page: p, dpi: 54, prefetch: false }),
+      );
+      void thumbHandle.promise
         .then((res) => {
           if (cancelled) return;
           setThumbMap((prev) => (prev[p] ? prev : { ...prev, [p]: res.dataUri }));
@@ -729,11 +858,12 @@ export function DocumentViewer({
 
   const handleScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      markScrolling();
       const y = e.nativeEvent.contentOffset.y;
       const layoutH = e.nativeEvent.layoutMeasurement?.height;
       syncScrollWindow(y, layoutH && layoutH > 0 ? layoutH : undefined);
     },
-    [syncScrollWindow],
+    [markScrolling, syncScrollWindow],
   );
 
   return (
@@ -1075,10 +1205,13 @@ export function DocumentViewer({
                     displayHeight={displayHeight}
                     isNearViewport={isNearViewport}
                     isVisible={isVisible}
+                    isCurrentPage={dim.page === currentPage}
+                    isScrollSettled={isScrollSettled}
                     theme={theme}
                     imageCacheRef={imageCacheRef}
                     textCacheRef={textCacheRef}
-                    renderPage={renderPage}
+                    requestPageImage={requestPageImage}
+                    cancelQueuedPageImage={cancelQueuedPageImage}
                     getPageTextLayer={getPageTextLayer}
                     registerNode={registerPageNode}
                     onPageLayout={handlePageLayout}

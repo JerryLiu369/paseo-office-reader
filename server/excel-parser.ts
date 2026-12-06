@@ -1,6 +1,6 @@
 import type { SheetSummary, SheetWindow } from "../shared/contracts";
 import { decodeXmlEntities, extractMatches, getXmlAttr, stripXmlTags } from "./xml";
-import { ZipArchive } from "./zip";
+import { openZipFile, type ZipLimits } from "./zip";
 
 export interface ParsedSheet {
   name: string;
@@ -170,8 +170,8 @@ function parseSheetXml(name: string, xml: string, sharedStrings: string[]): Pars
   };
 }
 
-export async function parseXlsxWorkbook(filePath: string): Promise<ParsedWorkbook> {
-  const zip = await ZipArchive.open(filePath);
+export async function parseXlsxWorkbook(filePath: string, limits?: ZipLimits): Promise<ParsedWorkbook> {
+  const zip = openZipFile(filePath, limits);
   const workbookXml = zip.readEntryText("xl/workbook.xml");
   if (!workbookXml) {
     throw new Error("无效的 .xlsx 文件：缺少 xl/workbook.xml");

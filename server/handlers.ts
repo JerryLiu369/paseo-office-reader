@@ -7,6 +7,7 @@ import { parseXlsxWorkbook, sliceSheetWindow, type ParsedWorkbook } from "./exce
 import { extractFallbackPreview } from "./fallback-extractor";
 import { getPdfPageText, getPdfPageTextLayer, inspectPdf, renderPdfPage, searchPdfText } from "./pdf-renderer";
 import { probeToolchain } from "./tools";
+import { ArchiveLimitError } from "./zip";
 
 type RegisteredDoc =
   | {
@@ -104,6 +105,19 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
         fallback: false,
       };
     } catch (xlsxErr) {
+      if (xlsxErr instanceof ArchiveLimitError) {
+        return {
+          mode: "fallback",
+          docId,
+          sourceFormat: "xlsx",
+          fallback: true,
+          fallbackReason: `表格超出安全解析上限 (${xlsxErr.message})`,
+          title: path.basename(resolvedPath),
+          sections: [{ type: "note", text: `无法预览 .xlsx 文件：${xlsxErr.message}` }],
+          truncated: false,
+          parseMs: Date.now() - startedAt,
+        };
+      }
       const msg = xlsxErr instanceof Error ? xlsxErr.message : String(xlsxErr);
       const conv = await convertWithLibreOffice(resolvedPath, "pdf");
       if (conv.ok) {
@@ -154,7 +168,20 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
           parseMs: Date.now() - startedAt,
           fallback: false,
         };
-      } catch {
+      } catch (xlsErr) {
+        if (xlsErr instanceof ArchiveLimitError) {
+          return {
+            mode: "fallback",
+            docId,
+            sourceFormat: "xls",
+            fallback: true,
+            fallbackReason: `表格超出安全解析上限 (${xlsErr.message})`,
+            title: path.basename(resolvedPath),
+            sections: [{ type: "note", text: `无法预览 .xls 文件：${xlsErr.message}` }],
+            truncated: false,
+            parseMs: Date.now() - startedAt,
+          };
+        }
         // Fall through to PDF or lightweight fallback
       }
     }
@@ -194,8 +221,12 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
       }
     }
 
-    const fallbackReason = conv.ok ? "Poppler (pdfinfo / pdftoppm) 不可用" : conv.reason;
     const preview = await extractFallbackPreview(resolvedPath, ext);
+    const fallbackReason = preview.limitError
+      ? `文档超出安全解析上限 (${preview.limitError})`
+      : conv.ok
+        ? "Poppler (pdfinfo / pdftoppm) 不可用"
+        : conv.reason;
     return {
       mode: "fallback",
       docId,

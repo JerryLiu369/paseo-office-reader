@@ -1,13 +1,14 @@
-import { readFile } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { FallbackSection } from "../shared/contracts";
 import { decodeXmlEntities, extractMatches, getXmlAttr, stripXmlTags } from "./xml";
-import { ZipArchive } from "./zip";
+import { ArchiveLimitError, MAX_ARCHIVE_FILE_BYTES, openZipFile, ZipArchive, type ZipLimits } from "./zip";
 
 export interface FallbackPreview {
   title: string;
   sections: FallbackSection[];
   truncated: boolean;
+  limitError?: string;
 }
 
 const MAX_SECTIONS = 400;
@@ -135,8 +136,15 @@ function extractPptxSections(zip: ZipArchive): FallbackPreview {
   };
 }
 
-async function extractBinaryLegacyText(filePath: string, format: string): Promise<FallbackPreview> {
-  const buf = await readFile(filePath);
+function extractBinaryLegacyText(filePath: string, format: string, maxFileBytes = MAX_ARCHIVE_FILE_BYTES): FallbackPreview {
+  const st = statSync(filePath);
+  if (st.size > maxFileBytes) {
+    throw new ArchiveLimitError(
+      `文档文件过大 (${(st.size / (1024 * 1024)).toFixed(1)} MiB > 上限 ${(maxFileBytes / (1024 * 1024)).toFixed(1)} MiB)`,
+      { kind: "file_size", limit: maxFileBytes, actual: st.size },
+    );
+  }
+  const buf = readFileSync(filePath);
   const utf16Runs = buf
     .toString("utf16le")
     .match(/[\u4e00-\u9fffA-Za-z0-9，。！？、；：“”‘’（）().,:;!?%+\-_/ ]{6,}/g);
@@ -161,22 +169,34 @@ async function extractBinaryLegacyText(filePath: string, format: string): Promis
   };
 }
 
-export async function extractFallbackPreview(filePath: string, ext: string): Promise<FallbackPreview> {
+export async function extractFallbackPreview(
+  filePath: string,
+  ext: string,
+  limits?: ZipLimits,
+): Promise<FallbackPreview> {
   const format = ext.toLowerCase().replace(/^\./, "") || path.extname(filePath).slice(1).toLowerCase();
   try {
     if (format === "docx") {
-      const zip = await ZipArchive.open(filePath);
+      const zip = openZipFile(filePath, limits);
       return extractDocxSections(zip);
     }
     if (format === "pptx") {
-      const zip = await ZipArchive.open(filePath);
+      const zip = openZipFile(filePath, limits);
       return extractPptxSections(zip);
     }
     if (format === "doc" || format === "ppt") {
-      return await extractBinaryLegacyText(filePath, format);
+      return extractBinaryLegacyText(filePath, format, limits?.maxFileBytes ?? MAX_ARCHIVE_FILE_BYTES);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof ArchiveLimitError) {
+      return {
+        title: `${format.toUpperCase()} 轻量预览`,
+        sections: [{ type: "note", text: `文档超出安全解析上限，已中止预览: ${msg}` }],
+        truncated: false,
+        limitError: msg,
+      };
+    }
     return {
       title: `${format.toUpperCase()} 轻量预览`,
       sections: [{ type: "note", text: `轻量解析失败: ${msg}` }],

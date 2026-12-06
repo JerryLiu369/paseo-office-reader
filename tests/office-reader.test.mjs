@@ -65,6 +65,35 @@ const scrollMath = await import(scrollMathBundlePath);
 const pdfRenderer = await import(pdfBundlePath);
 const msCom = await import(msComBundlePath);
 
+const zipBundlePath = path.join(tmpRoot, "zip-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("server/zip.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: zipBundlePath,
+});
+const excelBundlePath = path.join(tmpRoot, "excel-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("server/excel-parser.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: excelBundlePath,
+});
+const fallbackBundlePath = path.join(tmpRoot, "fallback-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("server/fallback-extractor.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: fallbackBundlePath,
+});
+
+const zipMod = await import(zipBundlePath);
+const excelParser = await import(excelBundlePath);
+const fallbackExtractor = await import(fallbackBundlePath);
+
 // Minimal pure-Node ZIP builder for synthetic .docx / .pptx / .xlsx fixtures
 function crc32(buf) {
   let c = 0xffffffff;
@@ -110,6 +139,59 @@ function buildZip(entries) {
     cd.writeUInt32LE(crc, 16);
     cd.writeUInt32LE(comp.length, 20);
     cd.writeUInt32LE(raw.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+
+    centralParts.push(cd);
+    offset += local.length + comp.length;
+  }
+
+  const cdBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function buildZipWithSpoofedSizes(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const [name, content, spoofedUncompressedSize] of entries) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const raw = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+    const comp = deflateRawSync(raw);
+    const crc = crc32(raw);
+    const declaredSize = spoofedUncompressedSize ?? raw.length;
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(comp.length, 18);
+    local.writeUInt32LE(declaredSize, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+
+    localParts.push(local, comp);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0x0800, 8);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(comp.length, 20);
+    cd.writeUInt32LE(declaredSize, 24);
     cd.writeUInt16LE(nameBuf.length, 28);
     cd.writeUInt32LE(offset, 42);
     nameBuf.copy(cd, 46);
@@ -506,4 +588,144 @@ test("8. Cross-platform scroll math: buildPageRects & computeScrollWindow", () =
   const unmeasuredState = scrollMath.computeScrollWindow(500, 0, fullRects, 2);
   assert.equal(unmeasuredState.currentPage, 1);
   assert.deepEqual(unmeasuredState.prefetchRange, { min: 1, max: 3 });
+});
+
+
+test("9. Bounded ZIP decompression limits (file size, entry count, entry size, total size, spoofed header bomb)", async () => {
+  // 9a. File size limit enforced before reading
+  const smallZipPath = path.join(tmpRoot, "limit-file.zip");
+  writeFileSync(smallZipPath, buildZip([["a.txt", "hello world".repeat(30)]]));
+  assert.throws(
+    () => zipMod.openZipFile(smallZipPath, { maxFileBytes: 64 }),
+    (err) => err instanceof zipMod.ArchiveLimitError && err.kind === "file_size",
+  );
+
+  // 9b. Entry count limit enforced
+  const manyEntriesPath = path.join(tmpRoot, "limit-entries.zip");
+  writeFileSync(
+    manyEntriesPath,
+    buildZip([
+      ["1.txt", "a"],
+      ["2.txt", "b"],
+      ["3.txt", "c"],
+      ["4.txt", "d"],
+    ]),
+  );
+  assert.throws(
+    () => zipMod.openZipFile(manyEntriesPath, { maxEntries: 3 }),
+    (err) => err instanceof zipMod.ArchiveLimitError && err.kind === "entry_count",
+  );
+
+  // 9c. Single entry size limit enforced even when ZIP header lies about uncompressedSize (maxOutputLength)
+  const spoofedBombPath = path.join(tmpRoot, "spoofed-bomb.zip");
+  const bombPayload = Buffer.alloc(64 * 1024, 0x41);
+  writeFileSync(spoofedBombPath, buildZipWithSpoofedSizes([["bomb.xml", bombPayload, 16]]));
+  const bombZip = zipMod.openZipFile(spoofedBombPath, { maxEntryBytes: 1024, maxTotalBytes: 4096 });
+  assert.throws(
+    () => bombZip.readEntryBuffer("bomb.xml"),
+    (err) => err instanceof zipMod.ArchiveLimitError && err.kind === "entry_size",
+  );
+  assert.equal(bombZip.getExpandedBytes(), 0);
+
+  // 9d. Cumulative document total size limit stops before decompressing remaining entries
+  const cumulativePath = path.join(tmpRoot, "cumulative.zip");
+  writeFileSync(
+    cumulativePath,
+    buildZipWithSpoofedSizes([
+      ["e1.txt", Buffer.alloc(600, 0x41), 10],
+      ["e2.txt", Buffer.alloc(600, 0x42), 10],
+      ["e3.txt", Buffer.alloc(600, 0x43), 10],
+    ]),
+  );
+  const cumZip = zipMod.openZipFile(cumulativePath, { maxEntryBytes: 1000, maxTotalBytes: 1300 });
+  assert.equal(cumZip.readEntryBuffer("e1.txt").length, 600);
+  assert.equal(cumZip.readEntryBuffer("e2.txt").length, 600);
+  assert.throws(
+    () => cumZip.readEntryBuffer("e3.txt"),
+    (err) => err instanceof zipMod.ArchiveLimitError && err.kind === "total_size",
+  );
+  assert.equal(cumZip.getExpandedBytes(), 1200);
+});
+
+test("10. Excel, Word, and PowerPoint paths return clean preview error on ZIP limit exceedance", async () => {
+  // 10a. Custom limits on parseXlsxWorkbook & extractFallbackPreview
+  const sampleXlsx = path.join(tmpRoot, "limit-sample.xlsx");
+  createSampleXlsx(sampleXlsx);
+  await assert.rejects(
+    () => excelParser.parseXlsxWorkbook(sampleXlsx, { maxEntryBytes: 50 }),
+    (err) => err?.name === "ArchiveLimitError" && err?.kind === "entry_size",
+  );
+
+  const sampleDocx = path.join(tmpRoot, "limit-sample.docx");
+  createSampleDocx(sampleDocx, "Title", "Body ".repeat(100));
+  const docxFb = await fallbackExtractor.extractFallbackPreview(sampleDocx, "docx", { maxTotalBytes: 100 });
+  assert.equal(docxFb.sections[0].type, "note");
+  assert.match(docxFb.sections[0].text, /安全解析上限/);
+  assert.ok(docxFb.limitError);
+
+  const samplePptx = path.join(tmpRoot, "limit-sample.pptx");
+  createSamplePptx(samplePptx);
+  const pptxFb = await fallbackExtractor.extractFallbackPreview(samplePptx, "pptx", { maxEntryBytes: 50 });
+  assert.equal(pptxFb.sections[0].type, "note");
+  assert.match(pptxFb.sections[0].text, /安全解析上限/);
+  assert.ok(pptxFb.limitError);
+
+  // 10b. End-to-end handleOpenDocument with real >20 MiB spoofed-header .xlsx ZIP bomb (~21 KiB on disk)
+  const bombXlsxPath = path.join(tmpRoot, "bomb.xlsx");
+  const hugeXml = `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>${"A".repeat(21 * 1024 * 1024)}</t></si></sst>`;
+  const bombXlsxBuf = buildZipWithSpoofedSizes([
+    [
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="S1" sheetId="1"/></sheets></workbook>`,
+      undefined,
+    ],
+    ["xl/sharedStrings.xml", hugeXml, 32],
+  ]);
+  writeFileSync(bombXlsxPath, bombXlsxBuf);
+
+  const xlsxRes = await handlers.handleOpenDocument({ path: bombXlsxPath });
+  assert.equal(xlsxRes.mode, "fallback");
+  assert.equal(xlsxRes.fallback, true);
+  assert.match(xlsxRes.fallbackReason, /安全解析上限/);
+  assert.equal(xlsxRes.sections[0].type, "note");
+  assert.match(xlsxRes.sections[0].text, /20\.0 MiB|上限/);
+
+  // 10c. End-to-end handleOpenDocument with >20 MiB spoofed-header .docx & .pptx fallback bombs
+  const bombDocxPath = path.join(tmpRoot, "bomb.docx");
+  writeFileSync(
+    bombDocxPath,
+    buildZipWithSpoofedSizes([
+      ["word/document.xml", `<w:document><w:body><w:p><w:r><w:t>${"B".repeat(21 * 1024 * 1024)}</w:t></w:r></w:p></w:body></w:document>`, 32],
+    ]),
+  );
+  const bombPptxPath = path.join(tmpRoot, "bomb.pptx");
+  writeFileSync(
+    bombPptxPath,
+    buildZipWithSpoofedSizes([
+      ["ppt/slides/slide1.xml", `<p:sld><a:p><a:r><a:t>${"C".repeat(21 * 1024 * 1024)}</a:t></a:r></a:p></p:sld>`, 32],
+    ]),
+  );
+
+  const prevSoffice = process.env.PASEO_OFFICE_READER_SOFFICE;
+  process.env.PASEO_OFFICE_READER_SOFFICE = "/nonexistent/soffice-missing";
+  tools.resetToolProbeCache();
+  try {
+    const docxRes = await handlers.handleOpenDocument({ path: bombDocxPath });
+    assert.equal(docxRes.mode, "fallback");
+    assert.equal(docxRes.fallback, true);
+    assert.match(docxRes.fallbackReason, /安全解析上限/);
+    assert.equal(docxRes.sections[0].type, "note");
+    assert.match(docxRes.sections[0].text, /安全解析上限/);
+
+    const pptxRes = await handlers.handleOpenDocument({ path: bombPptxPath });
+    assert.equal(pptxRes.mode, "fallback");
+    assert.equal(pptxRes.fallback, true);
+    assert.match(pptxRes.fallbackReason, /安全解析上限/);
+    assert.equal(pptxRes.sections[0].type, "note");
+    assert.match(pptxRes.sections[0].text, /安全解析上限/);
+  } finally {
+    if (prevSoffice === undefined) delete process.env.PASEO_OFFICE_READER_SOFFICE;
+    else process.env.PASEO_OFFICE_READER_SOFFICE = prevSoffice;
+    tools.resetToolProbeCache();
+  }
 });

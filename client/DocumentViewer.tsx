@@ -712,9 +712,6 @@ export function DocumentViewer({
         docId: doc.docId,
         allowLarge: preferredMode === "vector",
       });
-      if (trackDecision.vectorSource === "data-uri-rpc") {
-        return `data:application/pdf;base64,${res.base64}`;
-      }
       const blobUrl = base64ToPdfBlobUrl(res.base64);
       if (cancelled) {
         revokeBlobUrl(blobUrl);
@@ -1536,7 +1533,7 @@ export function DocumentViewer({
   );
 
   const isVectorMode = trackDecision.mode === "vector";
-  const modePillLabel = preferredMode === "auto" ? "自动" : preferredMode === "vector" ? "PDF" : "分页";
+  const modePillLabel = preferredMode === "auto" ? "自动" : isVectorMode ? "PDF" : "分页";
   const exceedsManualLimit = doc.pdfSizeBytes > MANUAL_VECTOR_PDF_MAX_BYTES;
 
   const toolBtnStyle = (active = false, disabled = false) => ({
@@ -1803,8 +1800,12 @@ export function DocumentViewer({
                   title: "原样矢量 PDF",
                   desc: exceedsManualLimit
                     ? "文件超过 25 MB，仅支持逐页流式"
-                    : "保留原始排版与矢量缩放（≤25 MB）",
-                  disabled: exceedsManualLimit,
+                    : !trackDecision.canForceVector
+                      ? "当前平台暂不支持原样矢量模式"
+                      : Platform.OS === "ios" && doc.sourceFormat.toLowerCase() !== "pdf"
+                        ? "使用 iOS 原生 QuickLook 矢量渲染"
+                        : "保留原始排版与矢量缩放（≤25 MB）",
+                  disabled: !trackDecision.canForceVector,
                 },
                 {
                   key: "paged" as const,

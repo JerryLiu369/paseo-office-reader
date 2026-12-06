@@ -2,7 +2,7 @@ export const VECTOR_PDF_MAX_BYTES = 5 * 1024 * 1024; // 5 MiB auto-track limit
 export const MANUAL_VECTOR_PDF_MAX_BYTES = 25 * 1024 * 1024; // 25 MiB manual vector limit
 
 export type ViewMode = "vector" | "paged";
-export type VectorSource = "file-url" | "blob-rpc" | "data-uri-rpc";
+export type VectorSource = "file-url" | "blob-rpc";
 export type PreferredViewMode = "auto" | "vector" | "paged";
 
 export interface ViewModeInput {
@@ -23,6 +23,27 @@ export interface ViewModeDecision {
   reason: string;
 }
 
+function resolveManualVectorSource(
+  isNativePdf: boolean,
+  input: ViewModeInput,
+): VectorSource | null {
+  if (input.platform === "android") {
+    return null;
+  }
+  if (isNativePdf) {
+    if (input.hasFileUrl) return "file-url";
+    if (input.platform === "web" && input.supportsBlobUrl) return "blob-rpc";
+    return null;
+  }
+  // Non-PDF (e.g. .docx / .pptx):
+  // - iOS WKWebView natively renders local file:// .docx/.pptx via Apple QuickLook
+  // - Web / Desktop uses converted PDF via blob: URL
+  if (input.platform === "ios") {
+    return input.hasFileUrl ? "file-url" : null;
+  }
+  return input.supportsBlobUrl ? "blob-rpc" : null;
+}
+
 export function resolveViewMode(input: ViewModeInput): ViewModeDecision {
   const fmt = input.sourceFormat.trim().toLowerCase();
   const isNativePdf = fmt === "pdf";
@@ -30,7 +51,6 @@ export function resolveViewMode(input: ViewModeInput): ViewModeDecision {
   const validSize = Number.isFinite(input.pdfSizeBytes) && input.pdfSizeBytes > 0;
   const withinAutoLimit = validSize && input.pdfSizeBytes <= VECTOR_PDF_MAX_BYTES;
   const withinManualLimit = validSize && input.pdfSizeBytes <= MANUAL_VECTOR_PDF_MAX_BYTES;
-  const canForceVector = withinManualLimit && !input.vectorFailed;
 
   if (input.vectorFailed) {
     return {
@@ -42,7 +62,12 @@ export function resolveViewMode(input: ViewModeInput): ViewModeDecision {
     };
   }
 
-  // Manual "原样矢量 PDF" mode: allow up to 25 MiB across PDF / Word / PPT on all platforms
+  const manualVectorSource = withinManualLimit
+    ? resolveManualVectorSource(isNativePdf, input)
+    : null;
+  const canForceVector = manualVectorSource !== null;
+
+  // Manual "原样矢量" mode: allow up to 25 MiB when a safe vector source exists
   if (preferred === "vector") {
     if (!withinManualLimit) {
       return {
@@ -54,21 +79,22 @@ export function resolveViewMode(input: ViewModeInput): ViewModeDecision {
       };
     }
 
-    let vectorSource: VectorSource;
-    if (isNativePdf && input.hasFileUrl) {
-      vectorSource = "file-url";
-    } else if (input.supportsBlobUrl) {
-      vectorSource = "blob-rpc";
-    } else {
-      vectorSource = "data-uri-rpc";
+    if (!manualVectorSource) {
+      return {
+        mode: "paged",
+        canUseVector: false,
+        canForceVector: false,
+        vectorSource: null,
+        reason: input.platform === "android" ? "android_uses_paged" : "no_vector_source",
+      };
     }
 
     return {
       mode: "vector",
       canUseVector: true,
       canForceVector: true,
-      vectorSource,
-      reason: `manual_vector_${vectorSource}`,
+      vectorSource: manualVectorSource,
+      reason: `manual_vector_${manualVectorSource}`,
     };
   }
 

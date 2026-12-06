@@ -1250,8 +1250,19 @@ test("19. Manual vector mode supports Word/PPT/PDF up to 25 MiB across platforms
   assert.equal(manual10m.mode, "vector");
   assert.equal(manual10m.vectorSource, "file-url");
 
-  // iPad App viewing Word/PPT with manual vector -> data-uri-rpc
+  // iPad App viewing Word/PPT: auto stays paged, manual vector -> file-url (QuickLook), never data-uri-rpc
   for (const fmt of ["docx", "pptx"]) {
+    const iosAuto = viewMode.resolveViewMode({
+      sourceFormat: fmt,
+      pdfSizeBytes: 2 * 1024 * 1024,
+      platform: "ios",
+      hasFileUrl: true,
+      supportsBlobUrl: false,
+      preferredMode: "auto",
+    });
+    assert.equal(iosAuto.mode, "paged");
+    assert.equal(iosAuto.canForceVector, true);
+
     const iosManual = viewMode.resolveViewMode({
       sourceFormat: fmt,
       pdfSizeBytes: 8 * 1024 * 1024,
@@ -1261,7 +1272,55 @@ test("19. Manual vector mode supports Word/PPT/PDF up to 25 MiB across platforms
       preferredMode: "vector",
     });
     assert.equal(iosManual.mode, "vector");
-    assert.equal(iosManual.vectorSource, "data-uri-rpc");
+    assert.equal(iosManual.vectorSource, "file-url");
+
+    const iosManualNoUrl = viewMode.resolveViewMode({
+      sourceFormat: fmt,
+      pdfSizeBytes: 8 * 1024 * 1024,
+      platform: "ios",
+      hasFileUrl: false,
+      supportsBlobUrl: false,
+      preferredMode: "vector",
+    });
+    assert.equal(iosManualNoUrl.mode, "paged");
+    assert.equal(iosManualNoUrl.canForceVector, false);
+    assert.equal(iosManualNoUrl.vectorSource, null);
+  }
+
+  // Android -> never allows manual vector (canForceVector = false, falls back to paged)
+  for (const fmt of ["pdf", "docx", "pptx"]) {
+    const androidManual = viewMode.resolveViewMode({
+      sourceFormat: fmt,
+      pdfSizeBytes: 1024 * 1024,
+      platform: "android",
+      hasFileUrl: true,
+      supportsBlobUrl: false,
+      preferredMode: "vector",
+    });
+    assert.equal(androidManual.mode, "paged");
+    assert.equal(androidManual.canForceVector, false);
+    assert.equal(androidManual.vectorSource, null);
+  }
+
+  // Invariant: data-uri-rpc is completely removed across all platform x format x preferredMode combos
+  for (const platform of ["web", "ios", "android", "macos", "windows"]) {
+    for (const sourceFormat of ["pdf", "docx", "pptx"]) {
+      for (const preferredMode of ["auto", "vector", "paged"]) {
+        for (const hasFileUrl of [true, false]) {
+          for (const supportsBlobUrl of [true, false]) {
+            const dec = viewMode.resolveViewMode({
+              sourceFormat,
+              pdfSizeBytes: 2 * 1024 * 1024,
+              platform,
+              hasFileUrl,
+              supportsBlobUrl,
+              preferredMode,
+            });
+            assert.notEqual(dec.vectorSource, "data-uri-rpc");
+          }
+        }
+      }
+    }
   }
 
   // Over 25 MiB -> rejected even in manual vector mode

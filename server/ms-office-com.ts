@@ -17,13 +17,14 @@ export function getMsOfficeComKind(filePath: string): MsOfficeComKind | null {
 export function buildMsOfficeComScript(kind: MsOfficeComKind): string {
   if (kind === "word") {
     return [
-      "$ErrorActionPreference = Stop",
+      "$ErrorActionPreference = 'Stop'",
       "$word = $null",
       "$doc = $null",
       "try {",
       "  $word = New-Object -ComObject Word.Application",
       "  $word.Visible = $false",
       "  $word.DisplayAlerts = 0",
+      "  $word.AutomationSecurity = 3",
       "  $doc = $word.Documents.Open($env:OFFICE_COM_INPUT, $false, $true)",
       "  $doc.ExportAsFixedFormat($env:OFFICE_COM_OUTPUT, 17)",
       "} finally {",
@@ -42,11 +43,12 @@ export function buildMsOfficeComScript(kind: MsOfficeComKind): string {
   }
 
   return [
-    "$ErrorActionPreference = Stop",
+    "$ErrorActionPreference = 'Stop'",
     "$ppt = $null",
     "$pres = $null",
     "try {",
     "  $ppt = New-Object -ComObject PowerPoint.Application",
+    "  $ppt.AutomationSecurity = 3",
     "  $pres = $ppt.Presentations.Open($env:OFFICE_COM_INPUT, -1, 0, 0)",
     "  $pres.SaveAs($env:OFFICE_COM_OUTPUT, 32)",
     "} finally {",

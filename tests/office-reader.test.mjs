@@ -1539,3 +1539,18 @@ test("24. LibreOffice isolated UserInstallation args & computeVisiblePageRegion 
   assert.ok(reg.xNorm >= 0 && reg.yNorm >= 0 && reg.xNorm + reg.wNorm <= 1 && reg.yNorm + reg.hNorm <= 1);
   assert.ok(reg.wNorm > 0.4 && reg.wNorm < 0.6);
 });
+
+test("25. buildMsOfficeComScript disables macros (AutomationSecurity = 3) before opening in Word and PowerPoint", async () => {
+  const { buildMsOfficeComScript } = await import("../server/ms-office-com.ts");
+  for (const [kind, secLine, openToken] of [
+    ["word", "$word.AutomationSecurity = 3", "$word.Documents.Open("],
+    ["powerpoint", "$ppt.AutomationSecurity = 3", "$ppt.Presentations.Open("],
+  ]) {
+    const script = buildMsOfficeComScript(kind);
+    const secIdx = script.indexOf(secLine);
+    const openIdx = script.indexOf(openToken);
+    assert.ok(secIdx !== -1, `${kind}: missing ${secLine}`);
+    assert.ok(openIdx !== -1, `${kind}: missing ${openToken}`);
+    assert.ok(secIdx < openIdx, `${kind}: AutomationSecurity must be set before Open()`);
+  }
+});

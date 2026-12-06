@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  getDocumentPdfRpc,
   getPageTextLayerRpc,
   getPageTextRpc,
   getSheetRpc,
@@ -10,6 +11,7 @@ import {
 } from "./shared/contracts";
 import {
   handleGetPageText,
+  handleGetDocumentPdf,
   handleGetPageTextLayer,
   handleGetSheet,
   handleOpenDocument,
@@ -20,6 +22,7 @@ import {
 
 export default function contribute(server: PluginServerContext) {
   server.handle(openDocumentRpc, handleOpenDocument);
+  server.handle(getDocumentPdfRpc, handleGetDocumentPdf);
   server.handle(renderPageRpc, handleRenderPage);
   server.handle(getSheetRpc, handleGetSheet);
   server.handle(searchPdfRpc, handleSearchPdf);

@@ -60,6 +60,7 @@ export const OpenDocumentResultSchema = z.discriminatedUnion("mode", [
     docId: z.string(),
     pageCount: z.number().int().min(1),
     pages: z.array(PageDimensionSchema),
+    pdfSizeBytes: z.number().int().nonnegative(),
     sourceFormat: z.string(),
     cacheHit: z.boolean(),
     convertMs: z.number(),
@@ -197,5 +198,17 @@ export const toolStatusRpc = defineRpc({
     cacheDir: z.string(),
     cacheBytes: z.number(),
     cacheMaxBytes: z.number(),
+  }),
+});
+
+export const getDocumentPdfRpc = defineRpc({
+  name: "office-reader.get-document-pdf",
+  input: z.object({
+    docId: z.string().min(1),
+  }),
+  output: z.object({
+    base64: z.string(),
+    sizeBytes: z.number().int().nonnegative(),
+    mimeType: z.literal("application/pdf"),
   }),
 });

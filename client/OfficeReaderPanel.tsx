@@ -66,7 +66,15 @@ export function OfficeReaderPanel({ file, theme, layout }: PluginFilePanelProps)
 
   const doc = query.data;
   if (doc.mode === "pdf") {
-    return <DocumentViewer doc={doc} fileName={file.name} theme={theme} compact={layout.compact} />;
+    return (
+      <DocumentViewer
+        doc={doc}
+        fileName={file.name}
+        getFileUrl={typeof file.url === "function" ? () => file.url() : undefined}
+        theme={theme}
+        compact={layout.compact}
+      />
+    );
   }
   if (doc.mode === "excel") {
     return <ExcelViewer doc={doc} fileName={file.name} theme={theme} compact={layout.compact} />;

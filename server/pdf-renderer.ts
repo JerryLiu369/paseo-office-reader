@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import os from "node:os";
 import { promisify } from "node:util";
 import type { PageDimension, PageTextLayer, TextLine, TextWord } from "../shared/contracts";
-import { getPdfinfoCommand, getPdftoppmCommand, getPdftotextCommand } from "./tools";
+import { getCwebpCommand, getPdfinfoCommand, getPdftoppmCommand, getPdftotextCommand, probeCwebp } from "./tools";
 import { decodeXmlEntities, getXmlAttr } from "./xml";
 
 const execFileAsync = promisify(execFile);
@@ -15,6 +15,12 @@ export const MAX_QUEUED_PREFETCH_JOBS = 6;
 export function jpegQualityForDpi(dpi: number): number {
   return dpi >= 180 ? 82 : 78;
 }
+
+export function webpQualityForDpi(dpi: number): number {
+  return dpi >= 180 ? 82 : 75;
+}
+
+const MAX_RENDER_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 export interface PdfMetadata {
   pageCount: number;
@@ -175,19 +181,38 @@ function runPdftoppmToJpegBuffer(pdfPath: string, page: number, dpi: number): Pr
     const child = spawn(getPdftoppmCommand(), args, { stdio: ["ignore", "pipe", "pipe"] });
     const chunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!child.killed) child.kill("SIGKILL");
+      reject(err);
+    };
 
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      reject(new Error(`pdftoppm timed out on page ${page}`));
+      finishError(new Error(`pdftoppm timed out on page ${page}`));
     }, 30_000);
 
-    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+    child.stdout.on("data", (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_RENDER_OUTPUT_BYTES) {
+        finishError(new Error(`pdftoppm output exceeded ${MAX_RENDER_OUTPUT_BYTES} bytes on page ${page}`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (errChunks.length < 32) errChunks.push(chunk);
+    });
     child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
+      finishError(err);
     });
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       if (code !== 0) {
         const errMsg = Buffer.concat(errChunks).toString("utf8").trim();
@@ -204,14 +229,142 @@ function runPdftoppmToJpegBuffer(pdfPath: string, page: number, dpi: number): Pr
   });
 }
 
+function runPdftoppmToWebpBuffer(pdfPath: string, page: number, dpi: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const ppmArgs = ["-r", String(dpi), "-f", String(page), "-l", String(page), pdfPath];
+    const webpArgs = [
+      "-q",
+      String(webpQualityForDpi(dpi)),
+      "-m",
+      "2",
+      "-mt",
+      "-quiet",
+      "-o",
+      "-",
+      "--",
+      "-",
+    ];
+
+    const ppm = spawn(getPdftoppmCommand(), ppmArgs, { stdio: ["ignore", "pipe", "pipe"] });
+    const cwebp = spawn(getCwebpCommand(), webpArgs, { stdio: ["pipe", "pipe", "pipe"] });
+
+    const outChunks: Buffer[] = [];
+    const ppmErrChunks: Buffer[] = [];
+    const webpErrChunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    let ppmClosed = false;
+    let webpClosed = false;
+    let ppmCode: number | null = null;
+    let webpCode: number | null = null;
+
+    const cleanupProcesses = () => {
+      ppm.stdout.unpipe(cwebp.stdin);
+      if (!ppm.killed) ppm.kill("SIGKILL");
+      if (!cwebp.killed) cwebp.kill("SIGKILL");
+      cwebp.stdin.destroy();
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupProcesses();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`WebP render pipeline timed out on page ${page}`));
+    }, 30_000);
+
+    ppm.stdout.pipe(cwebp.stdin);
+
+    cwebp.stdin.on("error", () => {
+      // Ignore EPIPE when cwebp exits early; close handler will report actual status
+    });
+    ppm.stderr.on("data", (chunk: Buffer) => {
+      if (ppmErrChunks.length < 32) ppmErrChunks.push(chunk);
+    });
+    cwebp.stderr.on("data", (chunk: Buffer) => {
+      if (webpErrChunks.length < 32) webpErrChunks.push(chunk);
+    });
+
+    cwebp.stdout.on("data", (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_RENDER_OUTPUT_BYTES) {
+        fail(new Error(`cwebp output exceeded ${MAX_RENDER_OUTPUT_BYTES} bytes on page ${page}`));
+        return;
+      }
+      outChunks.push(chunk);
+    });
+
+    ppm.on("error", (err) => fail(err));
+    cwebp.on("error", (err) => fail(err));
+
+    const tryFinish = () => {
+      if (settled || !ppmClosed || !webpClosed) return;
+      settled = true;
+      clearTimeout(timer);
+      if (ppmCode !== 0) {
+        const msg = Buffer.concat(ppmErrChunks).toString("utf8").trim();
+        reject(new Error(`pdftoppm exited with code ${ppmCode}: ${msg}`));
+        return;
+      }
+      if (webpCode !== 0) {
+        const msg = Buffer.concat(webpErrChunks).toString("utf8").trim();
+        reject(new Error(`cwebp exited with code ${webpCode}: ${msg}`));
+        return;
+      }
+      const out = Buffer.concat(outChunks);
+      if (out.length === 0) {
+        reject(new Error(`cwebp returned empty output for page ${page}`));
+        return;
+      }
+      resolve(out);
+    };
+
+    ppm.on("close", (code) => {
+      ppmClosed = true;
+      ppmCode = code;
+      if (code !== 0 && !settled) {
+        cwebp.stdin.end();
+      }
+      tryFinish();
+    });
+
+    cwebp.on("close", (code) => {
+      webpClosed = true;
+      webpCode = code;
+      if (code !== 0 && !settled && !ppmClosed) {
+        if (!ppm.killed) ppm.kill("SIGKILL");
+      }
+      tryFinish();
+    });
+  });
+}
+
+async function renderPageDataUri(pdfPath: string, page: number, dpi: number): Promise<string> {
+  const cwebpProbe = await probeCwebp();
+  if (cwebpProbe.available) {
+    try {
+      const webpBuf = await runPdftoppmToWebpBuffer(pdfPath, page, dpi);
+      return `data:image/webp;base64,${webpBuf.toString("base64")}`;
+    } catch {
+      // Seamless fallback to JPEG if cwebp fails on a specific page or environment
+    }
+  }
+  const jpgBuf = await runPdftoppmToJpegBuffer(pdfPath, page, dpi);
+  return `data:image/jpeg;base64,${jpgBuf.toString("base64")}`;
+}
+
 function drainQueue(): void {
   while (activeWorkers < MAX_CONCURRENT_RENDERS && renderQueue.length > 0) {
     const job = renderQueue.shift()!;
     activeWorkers++;
-    runPdftoppmToJpegBuffer(job.pdfPath, job.page, job.dpi)
-      .then((buf) => {
+    renderPageDataUri(job.pdfPath, job.page, job.dpi)
+      .then((dataUri) => {
         const entry: CacheEntry = {
-          dataUri: `data:image/jpeg;base64,${buf.toString("base64")}`,
+          dataUri,
           widthPt: job.widthPt,
           heightPt: job.heightPt,
         };
@@ -539,6 +692,7 @@ export async function searchPdfText(
     maxBuffer: 16 * 1024 * 1024,
   });
   const pages = stdout.split("\f");
+  if (!query) return { matches: [], totalMatches: 0 };
   const lowerQuery = query.toLowerCase();
   const matches: Array<{ page: number; snippet: string }> = [];
   let totalMatches = 0;

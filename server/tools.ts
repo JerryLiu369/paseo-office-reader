@@ -165,3 +165,56 @@ export async function probeToolchain(force = false): Promise<ToolchainStatus> {
   cachedTools = { status, checkedAt: now, envSig };
   return status;
 }
+
+
+export function getCwebpCandidates(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const override = env.OFFICE_READER_CWEBP || env.PASEO_OFFICE_READER_CWEBP;
+  if (override && override.trim()) {
+    return [override.trim()];
+  }
+  const candidates = ["cwebp"];
+  if (platform === "darwin") {
+    candidates.push("/opt/homebrew/bin/cwebp", "/usr/local/bin/cwebp");
+  }
+  return candidates;
+}
+
+let cachedCwebp: { probe: ToolProbe; checkedAt: number; envSig: string } | null = null;
+
+function getCwebpEnvSignature(): string {
+  return [
+    process.env.OFFICE_READER_CWEBP || "",
+    process.env.PASEO_OFFICE_READER_CWEBP || "",
+  ].join("|");
+}
+
+export function resetCwebpProbeCache(): void {
+  cachedCwebp = null;
+}
+
+export async function probeCwebp(force = false): Promise<ToolProbe> {
+  const now = Date.now();
+  const envSig = getCwebpEnvSignature();
+  if (!force && cachedCwebp && cachedCwebp.envSig === envSig && now - cachedCwebp.checkedAt < PROBE_TTL_MS) {
+    return cachedCwebp.probe;
+  }
+  const override = process.env.OFFICE_READER_CWEBP || process.env.PASEO_OFFICE_READER_CWEBP;
+  if (override && (override.trim() === "none" || override.trim() === "disabled")) {
+    const disabled: ToolProbe = { available: false, version: null, command: override.trim() };
+    cachedCwebp = { probe: disabled, checkedAt: now, envSig };
+    return disabled;
+  }
+  const probe = await probeCandidates(getCwebpCandidates(), ["-version"]);
+  cachedCwebp = { probe, checkedAt: now, envSig };
+  return probe;
+}
+
+export function getCwebpCommand(): string {
+  if (cachedCwebp && cachedCwebp.envSig === getCwebpEnvSignature() && cachedCwebp.probe.available) {
+    return cachedCwebp.probe.command;
+  }
+  return getCwebpCandidates()[0];
+}

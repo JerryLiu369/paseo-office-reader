@@ -33,6 +33,16 @@ await esbuild.build({
   outfile: toolsBundlePath,
 });
 
+const viewModeBundlePath = path.join(tmpRoot, "view-mode-bundle.mjs");
+await esbuild.build({
+  entryPoints: [path.resolve("shared/view-mode.ts")],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: viewModeBundlePath,
+});
+const viewMode = await import(viewModeBundlePath);
+
 const pdfBundlePath = path.join(tmpRoot, "pdf-bundle.mjs");
 await esbuild.build({
   entryPoints: [path.resolve("server/pdf-renderer.ts")],
@@ -369,7 +379,13 @@ test("2. LibreOffice docx->pdf conversion, disk cache hit, pdftoppm render & bac
     prefetch: true,
   });
   assert.equal(page1.cacheHit, false);
-  assert.equal(page1.dataUri.startsWith("data:image/jpeg;base64,"), true);
+  assert.equal(typeof first.pdfSizeBytes, "number");
+  assert.equal(first.pdfSizeBytes > 0, true);
+  assert.equal(
+    page1.dataUri.startsWith("data:image/webp;base64,") ||
+      page1.dataUri.startsWith("data:image/jpeg;base64,"),
+    true,
+  );
 
   // Wait briefly for background prefetch of page 2 to finish
   await new Promise((r) => setTimeout(r, 600));
@@ -942,4 +958,193 @@ test("13. Initial parallel warmup (pages 1..4) & 4-way client render scheduler",
   resolvers.get("b-med")("ok");
   resolvers.get("b-low")("ok");
   await Promise.all([bHigh.promise, bMed.promise, bLow.promise]);
+});
+
+
+test("14. Dual-track routing pure function resolveViewMode (platform x format x 5 MiB x manual toggle)", () => {
+  const MAX = viewMode.VECTOR_PDF_MAX_BYTES;
+  assert.equal(MAX, 5 * 1024 * 1024);
+
+  // A1: Native PDF <= 5 MiB on iOS/Web/Desktop with file.url() -> vector (file-url)
+  for (const platform of ["web", "ios", "macos", "windows"]) {
+    const dec = viewMode.resolveViewMode({
+      sourceFormat: "pdf",
+      pdfSizeBytes: MAX,
+      platform,
+      hasFileUrl: true,
+      supportsBlobUrl: platform === "web",
+    });
+    assert.equal(dec.mode, "vector");
+    assert.equal(dec.canUseVector, true);
+    assert.equal(dec.vectorSource, "file-url");
+  }
+
+  // A1 fallback on web when file.url() unavailable -> blob-rpc
+  const webNoFileUrl = viewMode.resolveViewMode({
+    sourceFormat: "pdf",
+    pdfSizeBytes: 1024,
+    platform: "web",
+    hasFileUrl: false,
+    supportsBlobUrl: true,
+  });
+  assert.equal(webNoFileUrl.mode, "vector");
+  assert.equal(webNoFileUrl.vectorSource, "blob-rpc");
+
+  // A2: Office docx/pptx <= 5 MiB on web -> vector (blob-rpc)
+  const webDocx = viewMode.resolveViewMode({
+    sourceFormat: "docx",
+    pdfSizeBytes: 250_000,
+    platform: "web",
+    hasFileUrl: true,
+    supportsBlobUrl: true,
+  });
+  assert.equal(webDocx.mode, "vector");
+  assert.equal(webDocx.vectorSource, "blob-rpc");
+
+  // iPad/iOS viewing Office docx/pptx -> Track B paged (DocumentFrame RN does not take blob:)
+  const iosDocx = viewMode.resolveViewMode({
+    sourceFormat: "docx",
+    pdfSizeBytes: 250_000,
+    platform: "ios",
+    hasFileUrl: true,
+    supportsBlobUrl: false,
+  });
+  assert.equal(iosDocx.mode, "paged");
+  assert.equal(iosDocx.canUseVector, false);
+
+  // Android -> always Track B paged
+  const androidPdf = viewMode.resolveViewMode({
+    sourceFormat: "pdf",
+    pdfSizeBytes: 100_000,
+    platform: "android",
+    hasFileUrl: true,
+    supportsBlobUrl: false,
+  });
+  assert.equal(androidPdf.mode, "paged");
+  assert.equal(androidPdf.canUseVector, false);
+
+  // Over 5 MiB -> always Track B paged
+  const hugePdf = viewMode.resolveViewMode({
+    sourceFormat: "pdf",
+    pdfSizeBytes: MAX + 1,
+    platform: "web",
+    hasFileUrl: true,
+    supportsBlobUrl: true,
+  });
+  assert.equal(hugePdf.mode, "paged");
+  assert.equal(hugePdf.canUseVector, false);
+
+  // Manual toggle to paged keeps canUseVector=true
+  const manualPaged = viewMode.resolveViewMode({
+    sourceFormat: "pdf",
+    pdfSizeBytes: 100_000,
+    platform: "web",
+    hasFileUrl: true,
+    supportsBlobUrl: true,
+    preferredMode: "paged",
+  });
+  assert.equal(manualPaged.mode, "paged");
+  assert.equal(manualPaged.canUseVector, true);
+
+  // Vector failure auto-fallback
+  const failed = viewMode.resolveViewMode({
+    sourceFormat: "pdf",
+    pdfSizeBytes: 100_000,
+    platform: "web",
+    hasFileUrl: true,
+    supportsBlobUrl: true,
+    vectorFailed: true,
+  });
+  assert.equal(failed.mode, "paged");
+  assert.equal(failed.canUseVector, false);
+});
+
+test("15. getDocumentPdf RPC: returns <=5 MiB PDF, rejects >5 MiB PDF, rejects non-PDF/unknown docId", async () => {
+  const docxPath = path.join(tmpRoot, "vector-rpc.docx");
+  createSampleDocx(docxPath, "Vector RPC Test", "Small PDF for blob RPC.");
+  const opened = await handlers.handleOpenDocument({ path: docxPath });
+  assert.equal(opened.mode, "pdf");
+
+  const pdfRes = await handlers.handleGetDocumentPdf({ docId: opened.docId });
+  assert.equal(pdfRes.mimeType, "application/pdf");
+  assert.equal(pdfRes.sizeBytes, opened.pdfSizeBytes);
+  const decoded = Buffer.from(pdfRes.base64, "base64");
+  assert.equal(decoded.subarray(0, 4).toString("ascii"), "%PDF");
+
+  // Unregistered docId must be rejected (no arbitrary path access)
+  await assert.rejects(
+    () => handlers.handleGetDocumentPdf({ docId: "nonexistent-doc-id" }),
+    /文档会话已过期或不存在/,
+  );
+
+  // Non-PDF (Excel) docId must be rejected
+  const xlsxPath = path.join(tmpRoot, "vector-reject.xlsx");
+  createSampleXlsx(xlsxPath);
+  const openedXlsx = await handlers.handleOpenDocument({ path: xlsxPath });
+  assert.equal(openedXlsx.mode, "excel");
+  await assert.rejects(
+    () => handlers.handleGetDocumentPdf({ docId: openedXlsx.docId }),
+    /不是 PDF 渲染模式/,
+  );
+
+  // Over 5 MiB PDF must be rejected before reading into memory
+  const oversizedPdf = path.join(tmpRoot, "oversized.pdf");
+  const bigBuf = Buffer.alloc(viewMode.VECTOR_PDF_MAX_BYTES + 1024, 0x20);
+  Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n").copy(bigBuf, 0);
+  // Use a real cached PDF header+body padded over 5 MiB so pdfinfo accepts it
+  const realCached = readdirSync(cacheDir).find((f) => f.endsWith(".pdf"));
+  assert.ok(realCached, "expected a cached pdf");
+  const { readFileSync } = await import("node:fs");
+  const realBytes = readFileSync(path.join(cacheDir, realCached));
+  const padded = Buffer.concat([realBytes, Buffer.alloc(viewMode.VECTOR_PDF_MAX_BYTES + 1024 - realBytes.length, 0x0a)]);
+  writeFileSync(oversizedPdf, padded);
+
+  const openedBig = await handlers.handleOpenDocument({ path: oversizedPdf });
+  assert.equal(openedBig.mode, "pdf");
+  assert.equal(openedBig.pdfSizeBytes > viewMode.VECTOR_PDF_MAX_BYTES, true);
+  await assert.rejects(
+    () => handlers.handleGetDocumentPdf({ docId: openedBig.docId }),
+    /超出矢量直传上限/,
+  );
+});
+
+test("16. WebP rendering & seamless JPEG fallback + empty search guard", async () => {
+  const docxPath = path.join(tmpRoot, "webp-fallback.docx");
+  createSampleDocx(docxPath, "WebP Test", "Testing WebP and JPEG fallback.");
+  const opened = await handlers.handleOpenDocument({ path: docxPath });
+  assert.equal(opened.mode, "pdf");
+
+  const prevCwebp = process.env.PASEO_OFFICE_READER_CWEBP;
+  try {
+    // 1) With cwebp disabled -> seamless JPEG fallback
+    process.env.PASEO_OFFICE_READER_CWEBP = "none";
+    const jpgRes = await handlers.handleRenderPage({
+      docId: opened.docId,
+      page: 1,
+      dpi: 96,
+      prefetch: false,
+    });
+    assert.equal(jpgRes.dataUri.startsWith("data:image/jpeg;base64,"), true);
+
+    // 2) With failing cwebp binary -> runtime fallback to JPEG
+    const badCwebp = path.join(tmpRoot, "bad-cwebp.sh");
+    writeFileSync(badCwebp, "#!/bin/sh\nexit 1\n");
+    chmodSync(badCwebp, 0o755);
+    process.env.PASEO_OFFICE_READER_CWEBP = badCwebp;
+    const jpgFallbackRes = await handlers.handleRenderPage({
+      docId: opened.docId,
+      page: 2,
+      dpi: 96,
+      prefetch: false,
+    });
+    assert.equal(jpgFallbackRes.dataUri.startsWith("data:image/jpeg;base64,"), true);
+
+    // 3) Empty search query guard (no infinite loop)
+    const emptySearch = await handlers.handleSearchPdf({ docId: opened.docId, query: "" });
+    assert.equal(emptySearch.totalMatches, 0);
+    assert.deepEqual(emptySearch.matches, []);
+  } finally {
+    if (prevCwebp === undefined) delete process.env.PASEO_OFFICE_READER_CWEBP;
+    else process.env.PASEO_OFFICE_READER_CWEBP = prevCwebp;
+  }
 });

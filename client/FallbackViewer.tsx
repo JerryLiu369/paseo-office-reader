@@ -52,7 +52,7 @@ export function FallbackViewer({
           </Text>
         </View>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          原因：{doc.fallbackReason}（安装 LibreOffice 与 Poppler 后可获得完整原版式渲染）
+          原因：{doc.fallbackReason}（零依赖纯 JS 轻量预览；安装可选依赖 LibreOffice 与 poppler-utils 后可获得完整原版式渲染）
         </Text>
       </View>
 

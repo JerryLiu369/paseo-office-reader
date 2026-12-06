@@ -1,6 +1,6 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { OpenDocumentResult, SheetWindow } from "../shared/contracts";
@@ -34,6 +34,7 @@ export function ExcelViewer({
   compact: boolean;
 }) {
   const getSheet = useRpc(getSheetRpc);
+  const toast = useToast();
   const [activeSheet, setActiveSheet] = useState(doc.activeSheetIndex);
   const [rowOffset, setRowOffset] = useState(doc.sheetData.rowOffset);
   const [windowData, setWindowData] = useState<SheetWindow>(doc.sheetData);
@@ -57,6 +58,8 @@ export function ExcelViewer({
       setActiveSheet(sheetIndex);
       setRowOffset(offset);
       setWindowData(next);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "加载工作表失败");
     } finally {
       setLoading(false);
     }

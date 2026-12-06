@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { OpenDocumentResult, PageDimension, SheetWindow } from "../shared/contracts";
+import { VECTOR_PDF_MAX_BYTES } from "../shared/view-mode";
 import { convertWithLibreOffice, getCacheStats } from "./converter";
 import { parseXlsxWorkbook, sliceSheetWindow, type ParsedWorkbook } from "./excel-parser";
 import { extractFallbackPreview } from "./fallback-extractor";
@@ -83,6 +84,7 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
       docId,
       pageCount: meta.pageCount,
       pages: meta.pages,
+      pdfSizeBytes: st.size,
       sourceFormat: "pdf",
       cacheHit: true,
       convertMs: Date.now() - startedAt,
@@ -124,7 +126,10 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
       if (conv.ok) {
         const tools = await probeToolchain();
         if (tools.pdfinfo.available && tools.pdftoppm.available) {
-          const meta = await inspectPdf(conv.outputPath);
+          const [meta, pdfStat] = await Promise.all([
+            inspectPdf(conv.outputPath),
+            stat(conv.outputPath).catch(() => null),
+          ]);
           registerDoc({ kind: "pdf", docId, pdfPath: conv.outputPath, pages: meta.pages });
           scheduleInitialWarmup(docId, conv.outputPath, meta.pages);
           return {
@@ -132,6 +137,7 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
             docId,
             pageCount: meta.pageCount,
             pages: meta.pages,
+            pdfSizeBytes: pdfStat?.size ?? 0,
             sourceFormat: "xlsx",
             cacheHit: conv.cacheHit,
             convertMs: Date.now() - startedAt,
@@ -208,7 +214,10 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
     if (conv.ok) {
       const tools = await probeToolchain();
       if (tools.pdfinfo.available && tools.pdftoppm.available) {
-        const meta = await inspectPdf(conv.outputPath);
+        const [meta, pdfStat] = await Promise.all([
+          inspectPdf(conv.outputPath),
+          stat(conv.outputPath).catch(() => null),
+        ]);
         registerDoc({ kind: "pdf", docId, pdfPath: conv.outputPath, pages: meta.pages });
         scheduleInitialWarmup(docId, conv.outputPath, meta.pages);
         return {
@@ -216,6 +225,7 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
           docId,
           pageCount: meta.pageCount,
           pages: meta.pages,
+          pdfSizeBytes: pdfStat?.size ?? 0,
           sourceFormat: ext,
           cacheHit: conv.cacheHit,
           convertMs: Date.now() - startedAt,
@@ -307,5 +317,36 @@ export async function handleToolStatus() {
     cacheDir: cache.cacheDir,
     cacheBytes: cache.cacheBytes,
     cacheMaxBytes: cache.cacheMaxBytes,
+  };
+}
+
+export async function handleGetDocumentPdf(input: { docId: string }): Promise<{
+  base64: string;
+  sizeBytes: number;
+  mimeType: "application/pdf";
+}> {
+  const doc = getDoc(input.docId);
+  if (doc.kind !== "pdf") {
+    throw new Error("当前文档不是 PDF 渲染模式");
+  }
+  const st = await stat(doc.pdfPath).catch(() => null);
+  if (!st || !st.isFile()) {
+    throw new Error("PDF 文件不存在或不可读");
+  }
+  if (st.size > VECTOR_PDF_MAX_BYTES) {
+    throw new Error(
+      `PDF 文件体积超出矢量直传上限 (${st.size} > ${VECTOR_PDF_MAX_BYTES} bytes)`,
+    );
+  }
+  const buf = await readFile(doc.pdfPath);
+  if (buf.length > VECTOR_PDF_MAX_BYTES) {
+    throw new Error(
+      `PDF 文件体积超出矢量直传上限 (${buf.length} > ${VECTOR_PDF_MAX_BYTES} bytes)`,
+    );
+  }
+  return {
+    base64: buf.toString("base64"),
+    sizeBytes: buf.length,
+    mimeType: "application/pdf",
   };
 }

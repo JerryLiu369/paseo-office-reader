@@ -69,8 +69,7 @@ const ZOOM_LEVELS = [0.75, 1.0, 1.25, 1.5, 2.0] as const;
 const MAX_CLIENT_IMAGE_CACHE = 32;
 const MAX_CLIENT_TEXT_CACHE = 32;
 const LAZY_WINDOW_RADIUS = 2;
-const MAX_CLIENT_CONCURRENT_RENDERS = 3;
-const BUFFER_PAGE_DEBOUNCE_MS = 120;
+const MAX_CLIENT_CONCURRENT_RENDERS = 4;
 const SCROLL_SETTLE_DELAY_MS = 120;
 const TEXT_LAYER_SETTLE_DELAY_MS = 450;
 
@@ -186,6 +185,7 @@ const PageSlot = memo(function PageSlot({
   textCacheRef,
   requestPageImage,
   cancelQueuedPageImage,
+  onSettledCurrentPage,
   getPageTextLayer,
   registerNode,
   onPageLayout,
@@ -209,6 +209,7 @@ const PageSlot = memo(function PageSlot({
     priority: number,
   ) => Promise<CachedClientPage>;
   cancelQueuedPageImage: (imageKey: string) => void;
+  onSettledCurrentPage: (page: number, dpi: number) => void;
   getPageTextLayer: (input: { docId: string; page: number }) => Promise<PageTextLayer>;
   registerNode: (page: number, node: unknown) => void;
   onPageLayout: (page: number, y: number, height: number) => void;
@@ -237,71 +238,45 @@ const PageSlot = memo(function PageSlot({
     }
 
     let cancelled = false;
-    let bufferTimer: ReturnType<typeof setTimeout> | null = null;
     const cached = imageCacheRef.current.get(imageKey);
     if (cached) {
       setPageData(cached);
       setLoading(false);
       setError(null);
-      if (isCurrentPage && isScrollSettled) {
-        void requestPageImage(
-          `prefetch:${imageKey}`,
-          { docId, page: dim.page, dpi, prefetch: true },
-          1,
-        ).catch(() => {});
-      }
       return;
     }
 
-    const startFetch = (priority: number, prefetch: boolean) => {
-      setLoading(true);
-      setError(null);
-      void requestPageImage(imageKey, { docId, page: dim.page, dpi, prefetch }, priority)
-        .then((res) => {
-          if (cancelled) return;
-          const entry: CachedClientPage = {
-            dataUri: res.dataUri,
-            widthPt: res.widthPt,
-            heightPt: res.heightPt,
-          };
-          lruPut(imageCacheRef.current, imageKey, entry, MAX_CLIENT_IMAGE_CACHE);
-          setPageData(entry);
+    const priority = isVisible ? 0 : 1;
+    setLoading(true);
+    setError(null);
+    void requestPageImage(imageKey, { docId, page: dim.page, dpi, prefetch: false }, priority)
+      .then((res) => {
+        const entry: CachedClientPage = {
+          dataUri: res.dataUri,
+          widthPt: res.widthPt,
+          heightPt: res.heightPt,
+        };
+        lruPut(imageCacheRef.current, imageKey, entry, MAX_CLIENT_IMAGE_CACHE);
+        if (cancelled) return;
+        setPageData(entry);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof Error && err.message.startsWith("Cancelled render request:")) {
           setLoading(false);
-        })
-        .catch((err) => {
-          if (cancelled) return;
-          if (err instanceof Error && err.message.startsWith("Cancelled render request:")) {
-            setLoading(false);
-            return;
-          }
-          setError(err instanceof Error ? err.message : String(err));
-          setLoading(false);
-        });
-    };
-
-    if (isVisible) {
-      // Viewport page: request immediately with highest priority; only trigger server prefetch once settled
-      startFetch(0, isCurrentPage && isScrollSettled);
-    } else {
-      // Buffer page: debounce 120ms so fast scrolling skips passed-by pages
-      bufferTimer = setTimeout(() => {
-        if (!cancelled) {
-          startFetch(1, false);
+          return;
         }
-      }, BUFFER_PAGE_DEBOUNCE_MS);
-    }
+        setError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
+      });
 
     return () => {
       cancelled = true;
-      if (bufferTimer !== null) {
-        clearTimeout(bufferTimer);
-      }
     };
   }, [
     isNearViewport,
     isVisible,
-    isCurrentPage,
-    isScrollSettled,
     docId,
     dim.page,
     dpi,
@@ -310,6 +285,12 @@ const PageSlot = memo(function PageSlot({
     requestPageImage,
     cancelQueuedPageImage,
   ]);
+
+  useEffect(() => {
+    if (!isCurrentPage || !isScrollSettled) return;
+    if (!imageCacheRef.current.has(imageKey)) return;
+    onSettledCurrentPage(dim.page, dpi);
+  }, [isCurrentPage, isScrollSettled, imageKey, dim.page, dpi, imageCacheRef, onSettledCurrentPage]);
 
   useEffect(() => {
     if (Platform.OS !== "web") return;
@@ -352,6 +333,8 @@ const PageSlot = memo(function PageSlot({
     [dim.page, onPageLayout],
   );
 
+  const resolvedPageData = pageData ?? imageCacheRef.current.get(imageKey) ?? null;
+
   return (
     <View
       ref={setRef as never}
@@ -375,11 +358,11 @@ const PageSlot = memo(function PageSlot({
           position: "relative",
         }}
       >
-        {isNearViewport && pageData ? (
+        {isNearViewport && resolvedPageData ? (
           Platform.OS === "web" ? (
             <>
               {createElement("img", {
-                src: pageData.dataUri,
+                src: resolvedPageData.dataUri,
                 alt: `Page ${dim.page}`,
                 draggable: false,
                 style: {
@@ -402,7 +385,7 @@ const PageSlot = memo(function PageSlot({
             </>
           ) : (
             <Image
-              source={{ uri: pageData.dataUri }}
+              source={{ uri: resolvedPageData.dataUri }}
               style={{ width: displayWidth, height: displayHeight }}
               resizeMode="contain"
             />
@@ -470,6 +453,7 @@ export function DocumentViewer({
   const programmaticScrollUntilRef = useRef<number>(0);
   const inputFocusedRef = useRef(false);
   const [isScrollSettled, setIsScrollSettled] = useState(true);
+  const [firstPageReadyKey, setFirstPageReadyKey] = useState<string | null>(null);
   const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const renderSchedulerRef = useRef<ReturnType<typeof createRenderRequestScheduler> | null>(null);
   if (!renderSchedulerRef.current) {
@@ -491,6 +475,7 @@ export function DocumentViewer({
     scrollSettleTimerRef.current = setTimeout(() => {
       scrollSettleTimerRef.current = null;
       setIsScrollSettled(true);
+    setFirstPageReadyKey(null);
     }, SCROLL_SETTLE_DELAY_MS);
   }, []);
 
@@ -515,7 +500,19 @@ export function DocumentViewer({
         }
         return existing.promise;
       }
-      const handle = renderSchedulerRef.current!.schedule(imageKey, priority, () => renderPage(input));
+      const handle = renderSchedulerRef.current!.schedule(imageKey, priority, async () => {
+        const res = await renderPage(input);
+        const entry: CachedClientPage = {
+          dataUri: res.dataUri,
+          widthPt: res.widthPt,
+          heightPt: res.heightPt,
+        };
+        lruPut(imageCacheRef.current, imageKey, entry, MAX_CLIENT_IMAGE_CACHE);
+        if (input.page === 1) {
+          setFirstPageReadyKey(`${input.docId}|${input.dpi}`);
+        }
+        return entry;
+      });
       inFlightRenderHandlesRef.current.set(imageKey, handle);
       void handle.promise.finally(() => {
         if (inFlightRenderHandlesRef.current.get(imageKey) === handle) {
@@ -533,6 +530,60 @@ export function DocumentViewer({
       existing.cancel();
     }
   }, []);
+
+  const handleSettledCurrentPage = useCallback(
+    (page: number, targetDpi: number) => {
+      if (doc.pageCount <= 16) return;
+      void renderPage({ docId: doc.docId, page, dpi: targetDpi, prefetch: true }).catch(() => {});
+    },
+    [doc.docId, doc.pageCount, renderPage],
+  );
+
+  useEffect(() => {
+    const targetReadyKey = `${doc.docId}|${dpi}`;
+    const page1Key = `${doc.docId}|1|${dpi}`;
+    if (firstPageReadyKey !== targetReadyKey && !imageCacheRef.current.has(page1Key)) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const prefetchPage = async (page: number) => {
+      if (cancelled) return;
+      const key = `${doc.docId}|${page}|${dpi}`;
+      if (imageCacheRef.current.has(key)) return;
+      try {
+        const entry = await requestPageImage(
+          key,
+          { docId: doc.docId, page, dpi, prefetch: false },
+          2,
+        );
+        lruPut(imageCacheRef.current, key, entry, MAX_CLIENT_IMAGE_CACHE);
+      } catch {
+        // Ignore cancelled or transient background prefetch errors
+      }
+    };
+
+    if (doc.pageCount <= 16) {
+      void (async () => {
+        for (let p = 2; p <= doc.pageCount; p++) {
+          if (cancelled) break;
+          await prefetchPage(p);
+        }
+      })();
+    } else {
+      const candidates = [currentPage + 1, currentPage + 2, currentPage + 3, currentPage - 1].filter(
+        (p) => p >= 1 && p <= doc.pageCount,
+      );
+      for (const p of candidates) {
+        void prefetchPage(p);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [firstPageReadyKey, currentPage, doc.docId, doc.pageCount, dpi, requestPageImage]);
 
   const pageLayouts = useMemo(
     () =>
@@ -1212,6 +1263,7 @@ export function DocumentViewer({
                     textCacheRef={textCacheRef}
                     requestPageImage={requestPageImage}
                     cancelQueuedPageImage={cancelQueuedPageImage}
+                    onSettledCurrentPage={handleSettledCurrentPage}
                     getPageTextLayer={getPageTextLayer}
                     registerNode={registerPageNode}
                     onPageLayout={handlePageLayout}

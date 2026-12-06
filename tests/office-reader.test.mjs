@@ -864,3 +864,82 @@ test("12. Server render queue: 4-way concurrency, priority preemption & stale pr
     pdfRenderer.clearPdfPageCache();
   }
 });
+
+
+test("13. Initial parallel warmup (pages 1..4) & 4-way client render scheduler", async () => {
+  const mockPdftoppm = path.join(tmpRoot, "mock-pdftoppm-warmup.sh");
+  writeFileSync(
+    mockPdftoppm,
+    "#!/usr/bin/env bash\nsleep 0.05\nprintf \xff\xd8\xff\xd9\n",
+  );
+  chmodSync(mockPdftoppm, 0o755);
+
+  const prevPdftoppm = process.env.PASEO_OFFICE_READER_PDFTOPPM;
+  process.env.PASEO_OFFICE_READER_PDFTOPPM = mockPdftoppm;
+  tools.resetToolProbeCache();
+  pdfRenderer.clearPdfPageCache();
+
+  try {
+    const pages = Array.from({ length: 6 }, (_, i) => ({
+      page: i + 1,
+      widthPt: 595.28,
+      heightPt: 841.89,
+    }));
+    const docKey = "warmup-test-doc";
+    const fakePdf = path.join(tmpRoot, "warmup-test.pdf");
+
+    // Non-blocking warmup of first 4 pages at default DPI 144
+    pdfRenderer.scheduleInitialWarmup(docKey, fakePdf, pages);
+    await new Promise((r) => setTimeout(r, 350));
+
+    for (let pNum = 1; pNum <= 4; pNum++) {
+      const res = await pdfRenderer.renderPdfPage(docKey, fakePdf, pages, pNum, 144, false);
+      assert.equal(res.cacheHit, true, `expected page ${pNum} to be warmed up in cache`);
+    }
+    const page5 = await pdfRenderer.renderPdfPage(docKey, fakePdf, pages, 5, 144, false);
+    assert.equal(page5.cacheHit, false);
+  } finally {
+    if (prevPdftoppm === undefined) delete process.env.PASEO_OFFICE_READER_PDFTOPPM;
+    else process.env.PASEO_OFFICE_READER_PDFTOPPM = prevPdftoppm;
+    tools.resetToolProbeCache();
+    pdfRenderer.clearPdfPageCache();
+  }
+
+  // 4-way client scheduler: priority 0 preempts 1 and 2
+  const scheduler4 = scrollMath.createRenderRequestScheduler(4);
+  assert.equal(scheduler4.getStats().maxConcurrent, 4);
+  const order = [];
+  const resolvers = new Map();
+  const make = (name, prio) =>
+    scheduler4.schedule(name, prio, () => {
+      order.push(name);
+      return new Promise((resolve) => resolvers.set(name, resolve));
+    });
+
+  const a1 = make("a1", 2);
+  const a2 = make("a2", 2);
+  const a3 = make("a3", 2);
+  const a4 = make("a4", 2);
+  const bLow = make("b-low", 2);
+  const bMed = make("b-med", 1);
+  const bHigh = make("b-high", 0);
+
+  assert.equal(scheduler4.getStats().active, 4);
+  assert.equal(scheduler4.getStats().queued, 3);
+
+  resolvers.get("a1")("ok");
+  resolvers.get("a2")("ok");
+  resolvers.get("a3")("ok");
+  resolvers.get("a4")("ok");
+  await Promise.all([a1.promise, a2.promise, a3.promise, a4.promise]);
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(order[4], "b-high");
+  assert.equal(order[5], "b-med");
+  assert.equal(order[6], "b-low");
+
+  resolvers.get("b-high")("ok");
+  resolvers.get("b-med")("ok");
+  resolvers.get("b-low")("ok");
+  await Promise.all([bHigh.promise, bMed.promise, bLow.promise]);
+});

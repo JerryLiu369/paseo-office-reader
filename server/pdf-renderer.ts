@@ -323,6 +323,23 @@ function enqueueRender(
   return promise;
 }
 
+export function scheduleInitialWarmup(
+  docKey: string,
+  pdfPath: string,
+  pages: PageDimension[],
+  dpi = 144,
+  maxPages = 4,
+): void {
+  const count = Math.min(maxPages, pages.length);
+  for (let targetPage = 1; targetPage <= count; targetPage++) {
+    const cacheKey = `${docKey}|${targetPage}|${dpi}`;
+    if (pageCache.has(cacheKey) || inFlightRenders.has(cacheKey)) continue;
+    const dim = pages[targetPage - 1];
+    if (!dim) continue;
+    void enqueueRender(cacheKey, pdfPath, targetPage, dpi, dim.widthPt, dim.heightPt, 1).catch(() => {});
+  }
+}
+
 export function schedulePrefetch(
   docKey: string,
   pdfPath: string,

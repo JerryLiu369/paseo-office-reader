@@ -1,6 +1,6 @@
 {
   "name": "paseo-office-reader",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "license": "MIT",
   "description": "Fast, native PDF, Word, Excel, and PowerPoint reader for Paseo",
   "files": [

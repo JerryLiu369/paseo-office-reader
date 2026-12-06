@@ -5,7 +5,7 @@ import type { OpenDocumentResult, PageDimension, SheetWindow } from "../shared/c
 import { convertWithLibreOffice, getCacheStats } from "./converter";
 import { parseXlsxWorkbook, sliceSheetWindow, type ParsedWorkbook } from "./excel-parser";
 import { extractFallbackPreview } from "./fallback-extractor";
-import { getPdfPageText, getPdfPageTextLayer, inspectPdf, renderPdfPage, searchPdfText } from "./pdf-renderer";
+import { getPdfPageText, getPdfPageTextLayer, inspectPdf, renderPdfPage, scheduleInitialWarmup, searchPdfText } from "./pdf-renderer";
 import { probeToolchain } from "./tools";
 import { ArchiveLimitError } from "./zip";
 
@@ -77,6 +77,7 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
 
     const meta = await inspectPdf(resolvedPath);
     registerDoc({ kind: "pdf", docId, pdfPath: resolvedPath, pages: meta.pages });
+    scheduleInitialWarmup(docId, resolvedPath, meta.pages);
     return {
       mode: "pdf",
       docId,
@@ -125,6 +126,7 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
         if (tools.pdfinfo.available && tools.pdftoppm.available) {
           const meta = await inspectPdf(conv.outputPath);
           registerDoc({ kind: "pdf", docId, pdfPath: conv.outputPath, pages: meta.pages });
+          scheduleInitialWarmup(docId, conv.outputPath, meta.pages);
           return {
             mode: "pdf",
             docId,
@@ -208,6 +210,7 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
       if (tools.pdfinfo.available && tools.pdftoppm.available) {
         const meta = await inspectPdf(conv.outputPath);
         registerDoc({ kind: "pdf", docId, pdfPath: conv.outputPath, pages: meta.pages });
+        scheduleInitialWarmup(docId, conv.outputPath, meta.pages);
         return {
           mode: "pdf",
           docId,

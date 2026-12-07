@@ -4,7 +4,7 @@ import path from "node:path";
 import type { OpenDocumentResult, PageDimension, SheetWindow } from "../shared/contracts";
 import { MANUAL_VECTOR_PDF_MAX_BYTES, VECTOR_PDF_MAX_BYTES } from "../shared/view-mode";
 import { convertWithLibreOffice, getCacheStats } from "./converter";
-import { parseXlsxWorkbook, sliceSheetWindow, type ParsedWorkbook } from "./excel-parser";
+import { WorkbookLimitError, parseXlsxWorkbook, sliceSheetWindow, type ParsedWorkbook } from "./excel-parser";
 import { extractFallbackPreview } from "./fallback-extractor";
 import { getPdfPageText, getPdfPageTextLayer, inspectPdf, renderPdfPage, renderPdfPageRegion, scheduleInitialWarmup, searchPdfText } from "./pdf-renderer";
 import { probeToolchain } from "./tools";
@@ -108,7 +108,7 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
         fallback: false,
       };
     } catch (xlsxErr) {
-      if (xlsxErr instanceof ArchiveLimitError) {
+      if (xlsxErr instanceof ArchiveLimitError || xlsxErr instanceof WorkbookLimitError) {
         return {
           mode: "fallback",
           docId,
@@ -177,7 +177,7 @@ export async function handleOpenDocument(input: { path: string }): Promise<OpenD
           fallback: false,
         };
       } catch (xlsErr) {
-        if (xlsErr instanceof ArchiveLimitError) {
+        if (xlsErr instanceof ArchiveLimitError || xlsErr instanceof WorkbookLimitError) {
           return {
             mode: "fallback",
             docId,

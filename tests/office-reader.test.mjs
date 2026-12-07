@@ -1713,3 +1713,120 @@ test("27. Excel parser degrades gracefully when xl/styles.xml is missing or malf
   assert.equal(doc.sheetData.styles, undefined);
   assert.equal(doc.sheetData.styleRows, undefined);
 });
+
+
+test("28. Excel parser enforces workbook cell, coordinate, and merge expansion budgets before allocating grids", async () => {
+  const makeXlsx = (sheets) => {
+    const sheetTags = sheets
+      .map((s, idx) => `<sheet name="${s.name}" sheetId="${idx + 1}" r:id="rId${idx + 1}"/>`)
+      .join("");
+    const relTags = sheets
+      .map(
+        (_s, idx) =>
+          `<Relationship Id="rId${idx + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${idx + 1}.xml"/>`,
+      )
+      .join("");
+    const entries = [
+      [
+        "xl/workbook.xml",
+        `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheetTags}</sheets></workbook>`,
+      ],
+      [
+        "xl/_rels/workbook.xml.rels",
+        `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relTags}</Relationships>`,
+      ],
+    ];
+    sheets.forEach((s, idx) => {
+      entries.push([`xl/worksheets/sheet${idx + 1}.xml`, s.xml]);
+    });
+    return buildZip(entries);
+  };
+
+  // 28a. Sparse coordinate bomb: tiny .xlsx with single cell at XFD1048576
+  const sparseBombPath = path.join(tmpRoot, "sparse-bomb.xlsx");
+  writeFileSync(
+    sparseBombPath,
+    makeXlsx([
+      {
+        name: "Bomb",
+        xml: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1048576"><c r="XFD1048576"><v>1</v></c></row></sheetData></worksheet>`,
+      },
+    ]),
+  );
+
+  const t0 = Date.now();
+  await assert.rejects(
+    () => excelParser.parseXlsxWorkbook(sparseBombPath),
+    (err) => err instanceof excelParser.WorkbookLimitError && (err.kind === "sheet_rows" || err.kind === "sheet_cols"),
+  );
+  const sparseDoc = await handlers.handleOpenDocument({ path: sparseBombPath });
+  const elapsedMs = Date.now() - t0;
+  assert.equal(sparseDoc.mode, "fallback");
+  assert.equal(sparseDoc.fallback, true);
+  assert.match(sparseDoc.fallbackReason, /表格超出安全解析上限/);
+  assert.ok(elapsedMs < 1000, `Expected millisecond rejection, got ${elapsedMs}ms`);
+
+  // 28b. Huge mergeCell A1:Z100000 and merge_expansion budget A1:OZ1000 (416 * 1000 = 416,000 > 200,000)
+  const hugeMergePath = path.join(tmpRoot, "huge-merge.xlsx");
+  writeFileSync(
+    hugeMergePath,
+    makeXlsx([
+      {
+        name: "MergeBomb",
+        xml: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><mergeCells count="1"><mergeCell ref="A1:Z100000"/></mergeCells><sheetData><row r="1"><c r="A1"><v>hi</v></c></row></sheetData></worksheet>`,
+      },
+    ]),
+  );
+  await assert.rejects(
+    () => excelParser.parseXlsxWorkbook(hugeMergePath),
+    (err) => err instanceof excelParser.WorkbookLimitError && err.kind === "sheet_rows",
+  );
+  const mergeDoc = await handlers.handleOpenDocument({ path: hugeMergePath });
+  assert.equal(mergeDoc.mode, "fallback");
+  assert.equal(mergeDoc.fallback, true);
+  assert.match(mergeDoc.fallbackReason, /表格超出安全解析上限/);
+
+  const mergeBudgetPath = path.join(tmpRoot, "merge-budget.xlsx");
+  writeFileSync(
+    mergeBudgetPath,
+    makeXlsx([
+      {
+        name: "MergeBudget",
+        xml: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><mergeCells count="1"><mergeCell ref="A1:OZ1000"/></mergeCells><sheetData><row r="1"><c r="A1"><v>hi</v></c></row></sheetData></worksheet>`,
+      },
+    ]),
+  );
+  await assert.rejects(
+    () => excelParser.parseXlsxWorkbook(mergeBudgetPath),
+    (err) => err instanceof excelParser.WorkbookLimitError && err.kind === "merge_expansion",
+  );
+
+  // 28c. Multi-sheet cumulative workbook cell budget (> 1,000,000 cells across sheets)
+  // SH is col 502 (<= 512), row 1000 (<= 50,000) => 502,000 cells per sheet; 2 sheets = 1,004,000 > 1,000,000
+  const multiSheetBombPath = path.join(tmpRoot, "multi-sheet-budget.xlsx");
+  writeFileSync(
+    multiSheetBombPath,
+    makeXlsx([
+      {
+        name: "S1",
+        xml: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1000"><c r="SH1000"><v>1</v></c></row></sheetData></worksheet>`,
+      },
+      {
+        name: "S2",
+        xml: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1000"><c r="SH1000"><v>2</v></c></row></sheetData></worksheet>`,
+      },
+    ]),
+  );
+  await assert.rejects(
+    () => excelParser.parseXlsxWorkbook(multiSheetBombPath),
+    (err) =>
+      err instanceof excelParser.WorkbookLimitError &&
+      err.kind === "workbook_cells" &&
+      err.sheetName === "S2" &&
+      err.limit === excelParser.EXCEL_LIMITS.maxWorkbookCells,
+  );
+  const multiDoc = await handlers.handleOpenDocument({ path: multiSheetBombPath });
+  assert.equal(multiDoc.mode, "fallback");
+  assert.equal(multiDoc.fallback, true);
+  assert.match(multiDoc.fallbackReason, /表格超出安全解析上限/);
+});

@@ -2,6 +2,66 @@ import type { CellMerge, CellStyle, SheetSummary, SheetWindow } from "../shared/
 import { decodeXmlEntities, extractMatches, getXmlAttr, stripXmlTags } from "./xml";
 import { openZipFile, type ZipLimits } from "./zip";
 
+export const EXCEL_LIMITS = {
+  maxWorkbookCells: 1_000_000,
+  maxSheetRows: 50_000,
+  maxSheetCols: 512,
+  maxMergeExpansionCells: 200_000,
+  maxPopulatedCells: 500_000,
+} as const;
+
+export interface WorkbookLimits {
+  maxWorkbookCells?: number;
+  maxSheetRows?: number;
+  maxSheetCols?: number;
+  maxMergeExpansionCells?: number;
+  maxPopulatedCells?: number;
+}
+
+interface ResolvedWorkbookLimits {
+  maxWorkbookCells: number;
+  maxSheetRows: number;
+  maxSheetCols: number;
+  maxMergeExpansionCells: number;
+  maxPopulatedCells: number;
+}
+
+export type WorkbookLimitKind =
+  | "sheet_rows"
+  | "sheet_cols"
+  | "populated_cells"
+  | "merge_expansion"
+  | "workbook_cells";
+
+export class WorkbookLimitError extends Error {
+  readonly kind: WorkbookLimitKind;
+  readonly limit: number;
+  readonly actual: number;
+  readonly sheetName?: string;
+
+  constructor(
+    message: string,
+    details: { kind: WorkbookLimitKind; limit: number; actual: number; sheetName?: string },
+  ) {
+    super(message);
+    this.name = "WorkbookLimitError";
+    this.kind = details.kind;
+    this.limit = details.limit;
+    this.actual = details.actual;
+    this.sheetName = details.sheetName;
+  }
+}
+
+function resolveWorkbookLimits(limits?: WorkbookLimits): ResolvedWorkbookLimits {
+  return {
+    maxWorkbookCells: limits?.maxWorkbookCells ?? EXCEL_LIMITS.maxWorkbookCells,
+    maxSheetRows: limits?.maxSheetRows ?? EXCEL_LIMITS.maxSheetRows,
+    maxSheetCols: limits?.maxSheetCols ?? EXCEL_LIMITS.maxSheetCols,
+    maxMergeExpansionCells: limits?.maxMergeExpansionCells ?? EXCEL_LIMITS.maxMergeExpansionCells,
+    maxPopulatedCells: limits?.maxPopulatedCells ?? EXCEL_LIMITS.maxPopulatedCells,
+  };
+}
+
 export interface ParsedSheet {
   name: string;
   rows: string[][];
@@ -630,6 +690,8 @@ function parseSheetXml(
   sharedStrings: string[],
   parsedStyles: ParsedStyles,
   date1904: boolean,
+  limits: ResolvedWorkbookLimits,
+  priorWorkbookCells: number,
 ): ParsedSheet {
   const explicitColWidths: number[] = [];
   for (const cm of extractMatches(xml, /<col\b([^>]*?)\/?>/g)) {
@@ -639,7 +701,7 @@ function parseSheetXml(
     const width = Number.parseFloat(getXmlAttr(attrs, "width") || "12");
     if (Number.isFinite(min) && Number.isFinite(max) && Number.isFinite(width)) {
       const px = Math.max(64, Math.min(360, Math.round(width * 8.5)));
-      for (let c = min - 1; c <= max - 1 && c < 500; c++) {
+      for (let c = Math.max(0, min - 1); c <= max - 1 && c < limits.maxSheetCols; c++) {
         explicitColWidths[c] = px;
       }
     }
@@ -648,17 +710,49 @@ function parseSheetXml(
   const merges: CellMerge[] = [];
   let maxRow = -1;
   let maxCol = -1;
-  for (const mm of extractMatches(xml, /<mergeCell\b([^>]*?)\/?>/g)) {
+  let mergeExpansionCells = 0;
+  const mergeRe = /<mergeCell\b([^>]*?)\/?>/g;
+  let mm: RegExpExecArray | null;
+  while ((mm = mergeRe.exec(xml)) !== null) {
     const ref = getXmlAttr(mm[1], "ref");
     if (!ref || !ref.includes(":")) continue;
     const [a, b] = ref.split(":");
     const start = parseCellRef(a);
     const end = parseCellRef(b);
-    if (start && end) {
-      merges.push({ sRow: start.row, sCol: start.col, eRow: end.row, eCol: end.col });
-      if (end.row > maxRow) maxRow = end.row;
-      if (end.col > maxCol) maxCol = end.col;
+    if (!start || !end) continue;
+    const r1 = Math.min(start.row, end.row);
+    const r2 = Math.max(start.row, end.row);
+    const c1 = Math.min(start.col, end.col);
+    const c2 = Math.max(start.col, end.col);
+    if (r1 < 0 || c1 < 0) continue;
+    if (r2 + 1 > limits.maxSheetRows) {
+      throw new WorkbookLimitError(
+        `工作表 "${name}" 合并单元格行坐标 (${r2 + 1}) 超出上限 (${limits.maxSheetRows})`,
+        { kind: "sheet_rows", limit: limits.maxSheetRows, actual: r2 + 1, sheetName: name },
+      );
     }
+    if (c2 + 1 > limits.maxSheetCols) {
+      throw new WorkbookLimitError(
+        `工作表 "${name}" 合并单元格列坐标 (${c2 + 1}) 超出上限 (${limits.maxSheetCols})`,
+        { kind: "sheet_cols", limit: limits.maxSheetCols, actual: c2 + 1, sheetName: name },
+      );
+    }
+    const span = (r2 - r1 + 1) * (c2 - c1 + 1);
+    mergeExpansionCells += span;
+    if (mergeExpansionCells > limits.maxMergeExpansionCells) {
+      throw new WorkbookLimitError(
+        `工作表 "${name}" 合并单元格展开规模 (${mergeExpansionCells.toLocaleString()}) 超出上限 (${limits.maxMergeExpansionCells.toLocaleString()})`,
+        {
+          kind: "merge_expansion",
+          limit: limits.maxMergeExpansionCells,
+          actual: mergeExpansionCells,
+          sheetName: name,
+        },
+      );
+    }
+    merges.push({ sRow: r1, sCol: c1, eRow: r2, eCol: c2 });
+    if (r2 > maxRow) maxRow = r2;
+    if (c2 > maxCol) maxCol = c2;
   }
 
   const rowMap = new Map<number, Map<number, string>>();
@@ -679,6 +773,7 @@ function parseSheetXml(
     return idx;
   };
 
+  let populatedCells = 0;
   const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
   let m: RegExpExecArray | null;
   while ((m = cellRe.exec(xml)) !== null) {
@@ -687,7 +782,20 @@ function parseSheetXml(
     const ref = getXmlAttr(attrs, "r");
     if (!ref) continue;
     const pos = parseCellRef(ref);
-    if (!pos) continue;
+    if (!pos || pos.row < 0 || pos.col < 0) continue;
+
+    if (pos.row + 1 > limits.maxSheetRows) {
+      throw new WorkbookLimitError(
+        `工作表 "${name}" 单元格行坐标 (${pos.row + 1}) 超出上限 (${limits.maxSheetRows})`,
+        { kind: "sheet_rows", limit: limits.maxSheetRows, actual: pos.row + 1, sheetName: name },
+      );
+    }
+    if (pos.col + 1 > limits.maxSheetCols) {
+      throw new WorkbookLimitError(
+        `工作表 "${name}" 单元格列坐标 (${pos.col + 1}) 超出上限 (${limits.maxSheetCols})`,
+        { kind: "sheet_cols", limit: limits.maxSheetCols, actual: pos.col + 1, sheetName: name },
+      );
+    }
 
     const cellType = getXmlAttr(attrs, "t") || "";
     const sAttr = getXmlAttr(attrs, "s");
@@ -723,6 +831,21 @@ function parseSheetXml(
 
     const pIdx = xf ? internStyle(xf.style) : null;
 
+    if (displayValue !== "" || pIdx !== null) {
+      populatedCells++;
+      if (populatedCells > limits.maxPopulatedCells) {
+        throw new WorkbookLimitError(
+          `工作表 "${name}" 非空单元格数量 (${populatedCells.toLocaleString()}) 超出上限 (${limits.maxPopulatedCells.toLocaleString()})`,
+          {
+            kind: "populated_cells",
+            limit: limits.maxPopulatedCells,
+            actual: populatedCells,
+            sheetName: name,
+          },
+        );
+      }
+    }
+
     if (displayValue !== "") {
       let rowCells = rowMap.get(pos.row);
       if (!rowCells) {
@@ -756,6 +879,19 @@ function parseSheetXml(
 
   const totalRows = Math.max(0, maxRow + 1);
   const totalCols = Math.max(0, maxCol + 1);
+  const sheetCells = totalRows * totalCols;
+  const nextTotalWorkbookCells = priorWorkbookCells + sheetCells;
+  if (nextTotalWorkbookCells > limits.maxWorkbookCells) {
+    throw new WorkbookLimitError(
+      `工作簿总单元格规模 (${nextTotalWorkbookCells.toLocaleString()}) 超出上限 (${limits.maxWorkbookCells.toLocaleString()})`,
+      {
+        kind: "workbook_cells",
+        limit: limits.maxWorkbookCells,
+        actual: nextTotalWorkbookCells,
+        sheetName: name,
+      },
+    );
+  }
   const rows: string[][] = [];
   const styleRows: (number | null)[][] = [];
   const rawRows: (string | null)[][] = [];
@@ -834,7 +970,12 @@ function parseSheetXml(
   };
 }
 
-export async function parseXlsxWorkbook(filePath: string, limits?: ZipLimits): Promise<ParsedWorkbook> {
+export async function parseXlsxWorkbook(
+  filePath: string,
+  limits?: ZipLimits,
+  workbookLimits?: WorkbookLimits,
+): Promise<ParsedWorkbook> {
+  const resolvedWorkbookLimits = resolveWorkbookLimits(workbookLimits);
   const zip = openZipFile(filePath, limits);
   const workbookXml = zip.readEntryText("xl/workbook.xml");
   if (!workbookXml) {
@@ -882,12 +1023,22 @@ export async function parseXlsxWorkbook(filePath: string, limits?: ZipLimits): P
 
   const sheets: ParsedSheet[] = [];
   const summaries: SheetSummary[] = [];
+  let totalWorkbookCells = 0;
 
   for (let i = 0; i < sheetEntries.length; i++) {
     const entry = sheetEntries[i];
     const sheetXml = zip.readEntryText(entry.target);
     if (!sheetXml) continue;
-    const parsed = parseSheetXml(entry.name, sheetXml, sharedStrings, parsedStyles, date1904);
+    const parsed = parseSheetXml(
+      entry.name,
+      sheetXml,
+      sharedStrings,
+      parsedStyles,
+      date1904,
+      resolvedWorkbookLimits,
+      totalWorkbookCells,
+    );
+    totalWorkbookCells += parsed.totalRows * parsed.totalCols;
     sheets.push(parsed);
     summaries.push({
       name: parsed.name,
